@@ -95,17 +95,30 @@ class FlacSyncEngine(context: Context) {
             override fun onPlaybackStateChanged(playbackState: Int) {
                 val ready = playbackState == Player.STATE_READY
                 if (ready) {
-                    pendingSeekWallMs?.let { issued ->
-                        val measured = SystemClock.elapsedRealtime() - issued
-                        // EMA 50 % : s'adapte vite à la vitesse réelle du stockage (SAF/microSD)
-                        seekLatencyEstMs = ((seekLatencyEstMs + measured) / 2).coerceIn(50L, MAX_SEEK_LATENCY_MS)
-                        pendingSeekWallMs = null
-                        Log.d(TAG, "Seek terminé en ${measured}ms (estimation=${seekLatencyEstMs}ms)")
-                    }
+                    // PAS de mesure ici : un seek émis en pause se termine quasi
+                    // instantanément (STATE_READY sans rebuffering), ce qui effondrerait
+                    // l'EMA vers son plancher et sous-compenserait systématiquement
+                    // les recalages -> boucle de re-seeks audibles (~1 Hz).
+                    // La latence réelle est mesurée dans onIsPlayingChanged.
                 }
                 _telemetry.update { it.copy(isReady = ready, seekLatencyMs = seekLatencyEstMs) }
                 // PAS de seek ici (c'était la cause de la boucle) : on laisse la PLL décider.
                 if (ready) tickPll()
+            }
+
+            override fun onIsPlayingChanged(isPlaying: Boolean) {
+                if (!isPlaying || pendingSeekWallMs == null) return
+                val issued = pendingSeekWallMs ?: return
+                val measured = SystemClock.elapsedRealtime() - issued
+                // Plancher 250 ms : une sous-estimation coûte un re-seek audible,
+                // une surestimation est absorbée sans clic par un départ légèrement en avance.
+                seekLatencyEstMs = ((seekLatencyEstMs + measured) / 2).coerceIn(250L, MAX_SEEK_LATENCY_MS)
+                pendingSeekWallMs = null
+                Log.d(TAG, "Seek+reprise en ${measured}ms (estimation=${seekLatencyEstMs}ms)")
+                // Grâce : laisser la latence de reprise se consumer avant toute nouvelle décision PLL.
+                holdUntilWallMs = SystemClock.elapsedRealtime() + seekLatencyEstMs + 300L
+                mainHandler.removeCallbacks(resumeAfterHold)
+                mainHandler.postDelayed(resumeAfterHold, seekLatencyEstMs + 300L)
             }
 
             override fun onPlayerError(error: PlaybackException) {
@@ -248,8 +261,17 @@ class FlacSyncEngine(context: Context) {
         // Garde-fou : un seek "perdu" ne doit jamais bloquer la PLL.
         pendingSeekWallMs?.let { if (exoPlayer.playbackState == Player.STATE_READY && now - it > 2 * MAX_SEEK_LATENCY_MS) pendingSeekWallMs = null }
         // Seek/chargement en cours, ou attente volontaire : ne rien décider.
-        if (exoPlayer.playbackState != Player.STATE_READY || pendingSeekWallMs != null) return
+        if (exoPlayer.playbackState != Player.STATE_READY) return
         if (now < holdUntilWallMs) return
+        // Seek/chargement en cours : reprendre la lecture dès READY (la latence réelle
+        // sera mesurée à la reprise), mais ne rien décider d'autre.
+        if (pendingSeekWallMs != null) {
+            if (exoPlayer.playbackState == Player.STATE_READY && shouldPlayFlac() && !exoPlayer.playWhenReady) {
+                exoPlayer.playWhenReady = true
+                exoPlayer.play()
+            }
+            return
+        }
 
         val ep = currentEpisode ?: return
         val tr = currentTrack ?: return
