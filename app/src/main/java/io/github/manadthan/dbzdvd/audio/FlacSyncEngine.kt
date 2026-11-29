@@ -59,6 +59,9 @@ data class FlacSyncTelemetry(
  */
 class FlacSyncEngine(context: Context) {
 
+    private val appContext = context.applicationContext
+    private var lastDiagWallMs = 0L
+
     private val exoPlayer: ExoPlayer = ExoPlayer.Builder(context.applicationContext).build()
     private val mainHandler = Handler(Looper.getMainLooper())
     private val syncPolicy = SyncPolicy()
@@ -228,6 +231,17 @@ class FlacSyncEngine(context: Context) {
         mainHandler.removeCallbacks(resumeAfterHold)
     }
 
+    /** Journal de synchro lisible sans adb : Android/data/<pkg>/files/sync.log (tronqué à 512 Ko). */
+    private fun diag(msg: String) {
+        Log.d(TAG, msg)
+        try {
+            val f = java.io.File(appContext.getExternalFilesDir(null), "sync.log")
+            if (f.length() > 512 * 1024) f.writeText("")
+            f.appendText("${SystemClock.elapsedRealtime()} $msg\n")
+        } catch (_: Exception) {
+        }
+    }
+
     private fun seekPaused(targetMs: Long) {
         exoPlayer.pause()
         pendingSeekWallMs = SystemClock.elapsedRealtime()
@@ -305,18 +319,23 @@ class FlacSyncEngine(context: Context) {
                 }
                 when (val c = syncPolicy.planHardCorrection(targetMs, driftMs, seekLatencyEstMs)) {
                     is HardCorrection.Wait -> {
-                        Log.d(TAG, "FLAC en avance de ${-driftMs}ms -> pause ${c.durationMs}ms")
+                        diag("EVENT wait ${c.durationMs}ms (FLAC en avance de ${-driftMs}ms)")
                         exoPlayer.pause()
                         holdUntilWallMs = now + c.durationMs
                         mainHandler.removeCallbacks(resumeAfterHold)
                         mainHandler.postDelayed(resumeAfterHold, c.durationMs)
                     }
                     is HardCorrection.Seek -> {
-                        Log.d(TAG, "Recalage FLAC : drift=${driftMs}ms -> seekTo(${c.seekToMs}ms) [lat≈${seekLatencyEstMs}ms]")
+                        diag("EVENT seek drift=${driftMs}ms -> seekTo(${c.seekToMs}ms) lat=${seekLatencyEstMs}ms")
                         seekPaused(c.seekToMs)
                     }
                 }
             }
+        }
+
+        if (now - lastDiagWallMs >= 1_000L) {
+            lastDiagWallMs = now
+            diag("drift=${driftMs}ms flac=${flacPos} target=${targetMs} speed=${appliedSpeed} act=${action::class.simpleName} playing=${exoPlayer.isPlaying} hardSeeks=${hardSeekCount} lat=${seekLatencyEstMs}")
         }
 
         _telemetry.update {

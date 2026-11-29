@@ -9,10 +9,10 @@ import kotlin.math.roundToLong
  * Décision d'asservissement produite par la boucle PLL toutes les ~200 ms.
  */
 sealed interface SyncAction {
-    /** Dans la zone morte (< 20 ms) : vitesse nominale. */
+    /** Dans la zone morte (< 45 ms) : vitesse nominale. */
     data class HoldNominal(val speed: Float) : SyncAction
 
-    /** Dérive légère (20..250 ms) : ajustement de vitesse proportionnel (0,5..3 %, pitch conservé), sans clic audio. */
+    /** Dérive légère (45..250 ms) : ajustement de vitesse proportionnel (0,5..3 %, pitch conservé), sans clic audio. */
     data class NudgeSpeed(val speed: Float, val driftMs: Long) : SyncAction
 
     /** Écart important (>= 250 ms) : recalage dur (pause ou seek FLAC). */
@@ -26,7 +26,7 @@ sealed interface SyncAction {
  * Pure Kotlin sans dépendance Android afin d'être facilement testable unitairement.
  */
 class SyncPolicy(
-    private val deadbandMs: Long = 20L,
+    private val deadbandMs: Long = 45L, // < seuil perceptible lip-sync : évite d'activer Sonic
     private val hardSeekThresholdMs: Long = 250L,
     private val nudgeRatio: Double = 0.005, // ±0,5 % minimum
     private val maxNudgeRatio: Double = 0.03, // ±3 % max (pitch conservé par Sonic)
