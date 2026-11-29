@@ -1,16 +1,21 @@
 {
   "schema_version": 1,
-  "default_track_preference": ["fr_vf", "jp_broadcast_tv", "dvd_original"],
+  "default_track_preference": [
+    "fr_vf",
+    "jp_broadcast_tv",
+    "dvd_original"
+  ],
   "discs": [
     {
       "disc_id": null,
       "volume_id": "DRAGON_BALL_Z_1",
       "volume_number": 1,
       "title": "Dragon Ball Z — Pony Canyon Vol. 1 (Épisodes 1 à 6)",
+      "_layout": "Title 1 = Play All, Title 2 = Marathon (sans OP/ED), Titles 3..8 = épisodes individuels",
       "episodes": [
         {
           "episode": 1,
-          "dvd_title": 1,
+          "dvd_title": 3,
           "title_start_ms": 0,
           "title_end_ms": null,
           "external_audio_tracks": [
@@ -18,8 +23,8 @@
               "id": "fr_vf",
               "label": "Français (VF FLAC)",
               "lang": "fr",
-              "audio_file": "FR/DBZ_001_FR_dragon_box_synced_Team_Mirolo.flac",
-              "offset_ms": 0,
+              "audio_file": "DBZ_001_FR_dragon_box_synced_Team_Mirolo.flac",
+              "offset_ms": -55,
               "rate_factor": 1.0,
               "segment_offsets": []
             },
@@ -27,8 +32,8 @@
               "id": "jp_broadcast_tv",
               "label": "Japonais Broadcast TV (FLAC)",
               "lang": "ja",
-              "audio_file": "JP_BROADCAST/DBZ_001_JP_broadcast_tv.flac",
-              "offset_ms": 0,
+              "audio_file": "DBZ 001 - Fuji - R2J DVD video synced - HKB.flac",
+              "offset_ms": -180,
               "rate_factor": 1.0,
               "segment_offsets": []
             }
@@ -36,7 +41,7 @@
         },
         {
           "episode": 2,
-          "dvd_title": 2,
+          "dvd_title": 4,
           "title_start_ms": 0,
           "title_end_ms": null,
           "external_audio_tracks": [
@@ -44,8 +49,8 @@
               "id": "fr_vf",
               "label": "Français (VF FLAC)",
               "lang": "fr",
-              "audio_file": "FR/DBZ_002_FR_dragon_box_synced_Team_Mirolo.flac",
-              "offset_ms": 0,
+              "audio_file": "DBZ_002_FR_dragon_box_synced_Team_Mirolo.flac",
+              "offset_ms": -55,
               "rate_factor": 1.0,
               "segment_offsets": []
             },
@@ -53,14 +58,284 @@
               "id": "jp_broadcast_tv",
               "label": "Japonais Broadcast TV (FLAC)",
               "lang": "ja",
-              "audio_file": "JP_BROADCAST/DBZ_002_JP_broadcast_tv.flac",
-              "offset_ms": 0,
+              "audio_file": "DBZ 002 - Fuji - R2J DVD video synced - HKB.flac",
+              "offset_ms": -180,
+              "rate_factor": 1.0,
+              "segment_offsets": []
+            }
+          ]
+        },
+        {
+          "episode": 3,
+          "dvd_title": 5,
+          "title_start_ms": 0,
+          "title_end_ms": null,
+          "external_audio_tracks": [
+            {
+              "id": "fr_vf",
+              "label": "Français (VF FLAC)",
+              "lang": "fr",
+              "audio_file": "DBZ_003_FR_dragon_box_synced_Team_Mirolo.flac",
+              "offset_ms": -55,
+              "rate_factor": 1.0,
+              "segment_offsets": []
+            },
+            {
+              "id": "jp_broadcast_tv",
+              "label": "Japonais Broadcast TV (FLAC)",
+              "lang": "ja",
+              "audio_file": "DBZ 003 - Fuji - R2J DVD video synced - HKB.flac",
+              "offset_ms": -180,
+              "rate_factor": 1.0,
+              "segment_offsets": []
+            }
+          ]
+        },
+        {
+          "episode": 4,
+          "dvd_title": 6,
+          "title_start_ms": 0,
+          "title_end_ms": null,
+          "external_audio_tracks": [
+            {
+              "id": "fr_vf",
+              "label": "Français (VF FLAC)",
+              "lang": "fr",
+              "audio_file": "DBZ_004_FR_dragon_box_synced_Team_Mirolo.flac",
+              "offset_ms": -55,
+              "rate_factor": 1.0,
+              "segment_offsets": []
+            },
+            {
+              "id": "jp_broadcast_tv",
+              "label": "Japonais Broadcast TV (FLAC)",
+              "lang": "ja",
+              "audio_file": "DBZ 004 - Fuji - R2J DVD video synced - HKB.flac",
+              "offset_ms": -180,
+              "rate_factor": 1.0,
+              "segment_offsets": []
+            }
+          ]
+        },
+        {
+          "episode": 5,
+          "dvd_title": 7,
+          "title_start_ms": 0,
+          "title_end_ms": null,
+          "external_audio_tracks": [
+            {
+              "id": "fr_vf",
+              "label": "Français (VF FLAC)",
+              "lang": "fr",
+              "audio_file": "DBZ_005_FR_dragon_box_synced_Team_Mirolo.flac",
+              "offset_ms": -55,
+              "rate_factor": 1.0,
+              "segment_offsets": []
+            },
+            {
+              "id": "jp_broadcast_tv",
+              "label": "Japonais Broadcast TV (FLAC)",
+              "lang": "ja",
+              "audio_file": "DBZ 005 - Fuji - R2J DVD video synced - HKB.flac",
+              "offset_ms": -180,
+              "rate_factor": 1.0,
+              "segment_offsets": []
+            }
+          ]
+        },
+        {
+          "episode": 6,
+          "dvd_title": 8,
+          "title_start_ms": 0,
+          "title_end_ms": null,
+          "external_audio_tracks": [
+            {
+              "id": "fr_vf",
+              "label": "Français (VF FLAC)",
+              "lang": "fr",
+              "audio_file": "DBZ_006_FR_dragon_box_synced_Team_Mirolo.flac",
+              "offset_ms": -55,
+              "rate_factor": 1.0,
+              "segment_offsets": []
+            },
+            {
+              "id": "jp_broadcast_tv",
+              "label": "Japonais Broadcast TV (FLAC)",
+              "lang": "ja",
+              "audio_file": "DBZ 006 - Fuji - R2J DVD video synced - HKB.flac",
+              "offset_ms": -180,
               "rate_factor": 1.0,
               "segment_offsets": []
             }
           ]
         }
       ]
+    },
+    {
+      "disc_id": null,
+      "volume_id": "DRAGON_BALL_Z_18",
+      "volume_number": 18,
+      "title": "Dragon Ball Z — Pony Canyon Vol. 18 (Épisodes 103 à 108)",
+      "_layout": "Title 1 = Play All, Title 2 = Marathon (sans OP/ED), Titles 3..8 = épisodes individuels",
+      "episodes": [
+        {
+          "episode": 103,
+          "dvd_title": 3,
+          "title_start_ms": 0,
+          "title_end_ms": null,
+          "external_audio_tracks": [
+            {
+              "id": "fr_vf",
+              "label": "Français (VF FLAC)",
+              "lang": "fr",
+              "audio_file": "DBZ_103_FR_dragon_box_synced_Team_Mirolo.flac",
+              "offset_ms": -55,
+              "rate_factor": 1.0,
+              "segment_offsets": []
+            },
+            {
+              "id": "jp_broadcast_tv",
+              "label": "Japonais Broadcast TV (FLAC)",
+              "lang": "ja",
+              "audio_file": "DBZ 103 - Fuji - R2J DVD video synced - HKB.flac",
+              "offset_ms": -180,
+              "rate_factor": 1.0,
+              "segment_offsets": []
+            }
+          ]
+        },
+        {
+          "episode": 104,
+          "dvd_title": 4,
+          "title_start_ms": 0,
+          "title_end_ms": null,
+          "external_audio_tracks": [
+            {
+              "id": "fr_vf",
+              "label": "Français (VF FLAC)",
+              "lang": "fr",
+              "audio_file": "DBZ_104_FR_dragon_box_synced_Team_Mirolo.flac",
+              "offset_ms": -55,
+              "rate_factor": 1.0,
+              "segment_offsets": []
+            },
+            {
+              "id": "jp_broadcast_tv",
+              "label": "Japonais Broadcast TV (FLAC)",
+              "lang": "ja",
+              "audio_file": "DBZ 104 - Fuji - R2J DVD video synced - HKB.flac",
+              "offset_ms": -180,
+              "rate_factor": 1.0,
+              "segment_offsets": []
+            }
+          ]
+        },
+        {
+          "episode": 105,
+          "dvd_title": 5,
+          "title_start_ms": 0,
+          "title_end_ms": null,
+          "external_audio_tracks": [
+            {
+              "id": "fr_vf",
+              "label": "Français (VF FLAC)",
+              "lang": "fr",
+              "audio_file": "DBZ_105_FR_dragon_box_synced_Team_Mirolo.flac",
+              "offset_ms": -55,
+              "rate_factor": 1.0,
+              "segment_offsets": []
+            },
+            {
+              "id": "jp_broadcast_tv",
+              "label": "Japonais Broadcast TV (FLAC)",
+              "lang": "ja",
+              "audio_file": "DBZ 105 - Fuji - R2J DVD video synced - HKB.flac",
+              "offset_ms": -180,
+              "rate_factor": 1.0,
+              "segment_offsets": []
+            }
+          ]
+        },
+        {
+          "episode": 106,
+          "dvd_title": 6,
+          "title_start_ms": 0,
+          "title_end_ms": null,
+          "external_audio_tracks": [
+            {
+              "id": "fr_vf",
+              "label": "Français (VF FLAC)",
+              "lang": "fr",
+              "audio_file": "DBZ_106_FR_dragon_box_synced_Team_Mirolo.flac",
+              "offset_ms": -55,
+              "rate_factor": 1.0,
+              "segment_offsets": []
+            },
+            {
+              "id": "jp_broadcast_tv",
+              "label": "Japonais Broadcast TV (FLAC)",
+              "lang": "ja",
+              "audio_file": "DBZ 106 - Fuji - R2J DVD video synced - HKB.flac",
+              "offset_ms": -180,
+              "rate_factor": 1.0,
+              "segment_offsets": []
+            }
+          ]
+        },
+        {
+          "episode": 107,
+          "dvd_title": 7,
+          "title_start_ms": 0,
+          "title_end_ms": null,
+          "external_audio_tracks": [
+            {
+              "id": "fr_vf",
+              "label": "Français (VF FLAC)",
+              "lang": "fr",
+              "audio_file": "DBZ_107_FR_dragon_box_synced_Team_Mirolo.flac",
+              "offset_ms": -55,
+              "rate_factor": 1.0,
+              "segment_offsets": []
+            },
+            {
+              "id": "jp_broadcast_tv",
+              "label": "Japonais Broadcast TV (FLAC)",
+              "lang": "ja",
+              "audio_file": "DBZ 107 - Fuji - R2J DVD video synced - HKB.flac",
+              "offset_ms": -180,
+              "rate_factor": 1.0,
+              "segment_offsets": []
+            }
+          ]
+        },
+        {
+          "episode": 108,
+          "dvd_title": 8,
+          "title_start_ms": 0,
+          "title_end_ms": null,
+          "external_audio_tracks": [
+            {
+              "id": "fr_vf",
+              "label": "Français (VF FLAC)",
+              "lang": "fr",
+              "audio_file": "DBZ_108_FR_dragon_box_synced_Team_Mirolo.flac",
+              "offset_ms": -55,
+              "rate_factor": 1.0,
+              "segment_offsets": []
+            },
+            {
+              "id": "jp_broadcast_tv",
+              "label": "Japonais Broadcast TV (FLAC)",
+              "lang": "ja",
+              "audio_file": "DBZ 108 - Fuji - R2J DVD video synced - HKB.flac",
+              "offset_ms": -180,
+              "rate_factor": 1.0,
+              "segment_offsets": []
+            }
+          ]
+        }
+      ],
+      "_calibration": "Ép. 103 mesuré avec check_sync.py : VF -50/-60/-125 ms, JP TV -175/-185/-190 ms (dérive nulle). Offsets par défaut -55 / -180 ms à confirmer en lecture réelle."
     }
   ]
 }

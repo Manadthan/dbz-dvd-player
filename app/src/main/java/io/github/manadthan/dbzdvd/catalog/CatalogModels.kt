@@ -26,6 +26,47 @@ data class DvdCatalog(
         }
         return null
     }
+
+    fun findDiscByVolume(volumeNumber: Int?): DiscEntry? =
+        volumeNumber?.let { n -> discs.firstOrNull { it.volumeNumber == n } }
+}
+
+/**
+ * Structure réelle des DVD Pony Canyon DBZ (constatée via `lsdvd -c` sur le Vol. 18) :
+ *  - Title 1 : Play All (6 épisodes avec OP/ED, 32 chapitres)
+ *  - Title 2 : mode "Story/Marathon" (6 épisodes SANS OP/ED)
+ *  - Titles 3..8 : les 6 épisodes individuels (Ch1 OP 1:49, Ch2 Partie A, Ch3 Partie B,
+ *    Ch4 ED 1:36, Ch5 Jikai Yokoku 0:30.7, Ch6 cellule de fin 0.5 s)
+ */
+object PonyCanyonLayout {
+    const val PLAY_ALL_TITLE = 1
+    const val MARATHON_TITLE = 2
+    const val FIRST_EPISODE_TITLE = 3
+    const val EPISODES_PER_VOLUME = 6
+    const val TOTAL_EPISODES = 291
+    const val TOTAL_VOLUMES = 49
+    /** Durée de l'opening "Cha-La Head-Cha-La" (chapitre 1 de chaque titre épisode). */
+    const val OPENING_MS = 109_000L
+
+    /** Index 1..6 de l'épisode sur le disque, ou null pour Play All / Marathon / menus. */
+    fun episodeIndexForTitle(dvdTitle: Int): Int? =
+        (dvdTitle - FIRST_EPISODE_TITLE + 1).takeIf { it in 1..EPISODES_PER_VOLUME }
+
+    /** Ex: Vol. 18, Title 3 -> épisode 103. */
+    fun episodeNumber(volumeNumber: Int, dvdTitle: Int): Int? {
+        if (volumeNumber !in 1..TOTAL_VOLUMES) return null
+        val idx = episodeIndexForTitle(dvdTitle) ?: return null
+        return ((volumeNumber - 1) * EPISODES_PER_VOLUME + idx).takeIf { it in 1..TOTAL_EPISODES }
+    }
+
+    private val trailingNumber = Regex("""(?<!\d)(\d{1,2})(?!.*\d)""")
+
+    /** Extrait le n° de volume d'un label UDF / nom d'ISO ("DRAGON_BALL_Z_18", "Dragonball Z 18.iso"). */
+    fun parseVolumeNumber(label: String?): Int? {
+        if (label.isNullOrBlank()) return null
+        val base = label.substringBeforeLast('.').takeIf { label.endsWith(".iso", true) } ?: label
+        return trailingNumber.find(base)?.groupValues?.get(1)?.toIntOrNull()?.takeIf { it in 1..TOTAL_VOLUMES }
+    }
 }
 
 @Serializable

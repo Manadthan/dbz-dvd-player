@@ -12,6 +12,7 @@ import androidx.documentfile.provider.DocumentFile
 import io.github.manadthan.dbzdvd.audio.FlacSyncEngine
 import io.github.manadthan.dbzdvd.audio.FlacSyncTelemetry
 import io.github.manadthan.dbzdvd.catalog.CatalogRepository
+import io.github.manadthan.dbzdvd.catalog.PonyCanyonLayout
 import io.github.manadthan.dbzdvd.catalog.DiscEntry
 import io.github.manadthan.dbzdvd.catalog.EpisodeMapping
 import io.github.manadthan.dbzdvd.catalog.ExternalAudioTrack
@@ -143,11 +144,20 @@ class DvdPlayerController(
         }
     }
 
+    /** N° de volume Pony Canyon (1..49) déduit du label UDF ou du nom de l'ISO. */
+    private val parsedVolumeNumber: Int? = when (source) {
+        is PlaybackSource.PhysicalDvd -> PonyCanyonLayout.parseVolumeNumber(source.volumeId)
+        is PlaybackSource.LocalTestMedia -> PonyCanyonLayout.parseVolumeNumber(
+            DocumentFile.fromSingleUri(context, source.uri)?.name ?: source.displayTitle,
+        )
+    }
+
     init {
         val catalog = catalogRepository.loadCatalog(prefs.flacTreeUri)
         discEntry = when (source) {
             is PlaybackSource.PhysicalDvd -> catalog.findDisc(source.discId, source.volumeId)
-            is PlaybackSource.LocalTestMedia -> if (isLocalDvdIso) catalog.discs.firstOrNull() else null
+                ?: catalog.findDiscByVolume(parsedVolumeNumber)
+            is PlaybackSource.LocalTestMedia -> if (isLocalDvdIso) catalog.findDiscByVolume(parsedVolumeNumber) else null
         }
     }
 
@@ -491,10 +501,17 @@ class DvdPlayerController(
     }
 
     private fun autoDiscoveredEpisode(dvdTitle: Int): EpisodeMapping? {
-        val discovered = catalogRepository.discoverTracksForEpisode(prefs.flacTreeUri, dvdTitle)
+        val volume = discEntry?.volumeNumber ?: parsedVolumeNumber
+        // Pony Canyon : Title 3..8 = épisodes ; Title 1 (Play All) / 2 (Marathon) exigent le catalogue.
+        val episodeNumber = if (volume != null) {
+            PonyCanyonLayout.episodeNumber(volume, dvdTitle) ?: return null
+        } else {
+            PonyCanyonLayout.episodeIndexForTitle(dvdTitle) ?: return null
+        }
+        val discovered = catalogRepository.discoverTracksForEpisode(prefs.flacTreeUri, episodeNumber)
         if (discovered.isEmpty()) return null
         return EpisodeMapping(
-            episode = dvdTitle,
+            episode = episodeNumber,
             dvdTitle = dvdTitle,
             externalAudioTracks = discovered,
         )
