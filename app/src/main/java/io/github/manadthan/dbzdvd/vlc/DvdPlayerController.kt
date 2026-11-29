@@ -4,9 +4,11 @@ import android.content.Context
 import android.net.Uri
 import android.os.Handler
 import android.os.Looper
+import android.os.ParcelFileDescriptor
 import android.util.Log
 import android.view.MotionEvent
 import android.view.Surface
+import androidx.documentfile.provider.DocumentFile
 import io.github.manadthan.dbzdvd.audio.FlacSyncEngine
 import io.github.manadthan.dbzdvd.audio.FlacSyncTelemetry
 import io.github.manadthan.dbzdvd.catalog.CatalogRepository
@@ -39,7 +41,7 @@ sealed interface PlaybackSource {
         val volumeId: String?,
     ) : PlaybackSource
 
-    /** Fichier local de test (ISO / VOB / MP4) pour valider synchro FLAC & shaders sans lecteur DVD. */
+    /** Fichier local de test (ISO DVD complet avec menus, VOB ou MP4) pour valider sans lecteur DVD. */
     data class LocalTestMedia(
         val uri: Uri,
         val displayTitle: String,
@@ -97,6 +99,22 @@ class DvdPlayerController(
     private var currentEpisode: EpisodeMapping? = null
     private var resolvedTrackUris: Map<String, Uri> = emptyMap()
     private var selectedTrackId: String = prefs.preferredTrackId
+    private var localPfd: ParcelFileDescriptor? = null
+
+    private val isLocalDvdIso: Boolean = when (source) {
+        is PlaybackSource.LocalTestMedia -> {
+            val name = DocumentFile.fromSingleUri(context, source.uri)?.name
+                ?: source.uri.lastPathSegment
+                ?: ""
+            name.endsWith(".iso", ignoreCase = true)
+        }
+        is PlaybackSource.PhysicalDvd -> false
+    }
+
+    private val hasDvdMenus: Boolean = when (source) {
+        is PlaybackSource.PhysicalDvd -> source.withMenus
+        is PlaybackSource.LocalTestMedia -> isLocalDvdIso
+    }
 
     private var videoLayout: VLCVideoLayout? = null
     private var glFilterView: GlVideoFilterView? = null
@@ -108,7 +126,7 @@ class DvdPlayerController(
         PlayerUiState(
             titleLabel = when (source) {
                 is PlaybackSource.PhysicalDvd -> source.volumeId ?: "DVD Dragon Ball Z"
-                is PlaybackSource.LocalTestMedia -> source.displayTitle
+                is PlaybackSource.LocalTestMedia -> if (isLocalDvdIso) "ISO DVD — ${source.displayTitle}" else source.displayTitle
             },
             videoConfig = VideoFilterConfig.fromPreset(prefs.videoPreset),
             useGlShader = prefs.useGlShader,
@@ -126,9 +144,10 @@ class DvdPlayerController(
     }
 
     init {
-        if (source is PlaybackSource.PhysicalDvd) {
-            val catalog = catalogRepository.loadCatalog(prefs.flacTreeUri)
-            discEntry = catalog.findDisc(source.discId, source.volumeId)
+        val catalog = catalogRepository.loadCatalog(prefs.flacTreeUri)
+        discEntry = when (source) {
+            is PlaybackSource.PhysicalDvd -> catalog.findDisc(source.discId, source.volumeId)
+            is PlaybackSource.LocalTestMedia -> if (isLocalDvdIso) catalog.discs.firstOrNull() else null
         }
     }
 
@@ -169,10 +188,14 @@ class DvdPlayerController(
         val filterCfg = _state.value.videoConfig
         val media = when (source) {
             is PlaybackSource.PhysicalDvd -> Media(vlcEngine.libVlc, Uri.parse(source.mrl))
-            is PlaybackSource.LocalTestMedia -> Media(vlcEngine.libVlc, source.uri)
+            is PlaybackSource.LocalTestMedia -> openLocalMedia(source.uri)
+        }
+        if (media == null) {
+            _state.update { it.copy(errorMessage = "Impossible d'ouvrir le fichier local sélectionné") }
+            return
         }
 
-        filterCfg.toVlcMediaOptions(limitDriveSpeed2x = prefs.limitDriveSpeed2x).forEach { opt ->
+        filterCfg.toVlcMediaOptions(limitDriveSpeed2x = source is PlaybackSource.PhysicalDvd && prefs.limitDriveSpeed2x).forEach { opt ->
             media.addOption(opt)
         }
         media.addOption(":menu-language=ja")
@@ -187,9 +210,23 @@ class DvdPlayerController(
 
         mainHandler.post(telemetryPoller)
 
-        if (source is PlaybackSource.LocalTestMedia) {
+        if (source is PlaybackSource.LocalTestMedia && !isLocalDvdIso) {
             setupLocalTestEpisode(source)
         }
+    }
+
+    private fun openLocalMedia(uri: Uri): Media? {
+        if (uri.scheme == "content") {
+            val pfd = try {
+                context.contentResolver.openFileDescriptor(uri, "r")
+            } catch (e: Exception) {
+                Log.e(TAG, "Erreur ouverture ParcelFileDescriptor pour $uri", e)
+                null
+            } ?: return null
+            localPfd = pfd
+            return Media(vlcEngine.libVlc, pfd.fileDescriptor)
+        }
+        return Media(vlcEngine.libVlc, uri)
     }
 
     fun togglePlayPause() {
@@ -317,6 +354,11 @@ class DvdPlayerController(
                         mediaPlayer.detachViews()
                     }
                     mediaPlayer.release()
+                    try {
+                        localPfd?.close()
+                    } catch (_: Exception) {
+                    }
+                    localPfd = null
                 }
                 onStopped()
             }
@@ -346,7 +388,7 @@ class DvdPlayerController(
                 val timeMs = event.timeChanged
                 _state.update { it.copy(timeMs = timeMs, currentChapterIndex = mediaPlayer.chapter) }
                 flacEngine.onVideoTimeChanged(timeMs)
-                if (source is PlaybackSource.PhysicalDvd) {
+                if (source is PlaybackSource.PhysicalDvd || isLocalDvdIso) {
                     checkEpisodeTransition(timeMs)
                 }
             }
@@ -383,16 +425,12 @@ class DvdPlayerController(
     private fun refreshDvdState() {
         val titleIdx = mediaPlayer.title
         val chapters = mediaPlayer.getChapters(-1)
-        val isMenu = when (source) {
-            is PlaybackSource.LocalTestMedia -> false
-            is PlaybackSource.PhysicalDvd -> {
-                if (!source.withMenus) false
-                else {
-                    val titles = mediaPlayer.titles
-                    val currentTitle = titles?.getOrNull(titleIdx)
-                    currentTitle?.isMenu == true || (mediaPlayer.length <= 0L && titleIdx <= 0)
-                }
-            }
+        val isMenu = if (!hasDvdMenus) {
+            false
+        } else {
+            val titles = mediaPlayer.titles
+            val currentTitle = titles?.getOrNull(titleIdx)
+            currentTitle?.isMenu == true || (mediaPlayer.length <= 0L && titleIdx <= 0)
         }
 
         val previousMenu = _state.value.inMenu
@@ -414,7 +452,7 @@ class DvdPlayerController(
         if (isMenu) {
             // Dans les menus japonais : toujours laisser le son natif du DVD actif !
             mediaPlayer.volume = 100
-        } else if (source is PlaybackSource.PhysicalDvd) {
+        } else if (source is PlaybackSource.PhysicalDvd || isLocalDvdIso) {
             checkEpisodeTransition(mediaPlayer.time.coerceAtLeast(0L))
         } else {
             applyActiveAudioSelection()
@@ -423,14 +461,33 @@ class DvdPlayerController(
 
     private fun checkEpisodeTransition(timeMs: Long) {
         val dvdTitle = mediaPlayer.title.takeIf { it > 0 } ?: return
+        val localOverrides = localOverrideUris()
         val resolved = discEntry?.resolveEpisode(dvdTitle, timeMs)
             ?: autoDiscoveredEpisode(dvdTitle)
+            ?: fallbackOverrideEpisode(dvdTitle, localOverrides)
 
         if (resolved?.episode != currentEpisode?.episode || resolved?.dvdTitle != currentEpisode?.dvdTitle) {
             currentEpisode = resolved
-            refreshAvailableTracksForCurrentEpisode()
+            refreshAvailableTracksForCurrentEpisode(localOverrides)
             applyActiveAudioSelection()
         }
+    }
+
+    private fun localOverrideUris(): Map<String, Uri> {
+        val local = source as? PlaybackSource.LocalTestMedia ?: return emptyMap()
+        return buildMap {
+            local.overrideFrFlacUri?.let { put("fr_vf", it) }
+            local.overrideJpBroadcastFlacUri?.let { put("jp_broadcast_tv", it) }
+        }
+    }
+
+    private fun fallbackOverrideEpisode(dvdTitle: Int, overrides: Map<String, Uri>): EpisodeMapping? {
+        if (overrides.isEmpty()) return null
+        val tracks = buildList {
+            if ("fr_vf" in overrides) add(ExternalAudioTrack("fr_vf", "Français (VF FLAC)", "fr", "local_fr.flac"))
+            if ("jp_broadcast_tv" in overrides) add(ExternalAudioTrack("jp_broadcast_tv", "Japonais Broadcast TV (FLAC)", "ja", "local_jp_tv.flac"))
+        }
+        return EpisodeMapping(episode = dvdTitle, dvdTitle = dvdTitle, externalAudioTracks = tracks)
     }
 
     private fun autoDiscoveredEpisode(dvdTitle: Int): EpisodeMapping? {
