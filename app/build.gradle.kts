@@ -1,4 +1,5 @@
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
+import java.util.Properties
 
 plugins {
     alias(libs.plugins.android.application)
@@ -7,8 +8,21 @@ plugins {
     alias(libs.plugins.kotlin.serialization)
 }
 
+val versionProps = Properties().apply {
+    val file = rootProject.file("version.properties")
+    if (file.isFile) file.inputStream().use { load(it) }
+}
+val baseVersionName = versionProps.getProperty("VERSION_NAME", "0.1.0")
+val resolvedVersionName = providers.gradleProperty("versionName").orElse(baseVersionName).get()
+val resolvedVersionCode = providers.gradleProperty("versionCode").map { it.toInt() }.orElse(1).get()
+
 val localLiblaserAar = file("libs/libvlc-release.aar")
 val hasLiblaserAar = localLiblaserAar.isFile
+val engineSuffix = if (hasLiblaserAar) "liblaser" else "eap"
+
+base {
+    archivesName.set("dbz-dvd-player-v$resolvedVersionName-$engineSuffix")
+}
 
 android {
     namespace = "io.github.manadthan.dbzdvd"
@@ -18,8 +32,8 @@ android {
         applicationId = "io.github.manadthan.dbzdvd"
         minSdk = 23 // Compatible Samsung Galaxy Tab S3 (Android 9) & Retroid Pocket 6
         targetSdk = 35
-        versionCode = 1
-        versionName = "0.1.0-poc"
+        versionCode = resolvedVersionCode
+        versionName = resolvedVersionName
 
         buildConfigField("boolean", "HAS_LIBLASER_AAR", hasLiblaserAar.toString())
 

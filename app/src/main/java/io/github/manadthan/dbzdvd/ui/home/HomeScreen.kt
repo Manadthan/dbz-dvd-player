@@ -80,16 +80,16 @@ fun HomeScreen(
         ) {
             Column {
                 Text(
-                    text = "DBZ Portable DVD Player",
+                    text = "DBZ Portable DVD Player  v${BuildConfig.VERSION_NAME}",
                     style = MaterialTheme.typography.headlineSmall,
                     color = DbzOrange,
                     fontWeight = FontWeight.Bold,
                 )
                 Text(
                     text = if (BuildConfig.HAS_LIBLASER_AAR) {
-                        "Moteur : libVLC 4 + liblaser (DVD USB actif)"
+                        "Build #${BuildConfig.VERSION_CODE} • Moteur : libVLC 4 + liblaser (DVD USB actif)"
                     } else {
-                        "Moteur : libVLC 4 EAP (place libvlc-release.aar dans app/libs/ pour DVD USB)"
+                        "Build #${BuildConfig.VERSION_CODE} • Moteur : libVLC 4 EAP (test ISO/fichiers locaux)"
                     },
                     style = MaterialTheme.typography.bodySmall,
                     color = if (BuildConfig.HAS_LIBLASER_AAR) Color(0xFF6EE7B7) else Color(0xFFFBBF24),

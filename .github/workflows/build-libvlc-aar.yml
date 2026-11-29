@@ -17,12 +17,18 @@ on:
         required: true
         default: "v0.2.0"
 
+permissions:
+  contents: write
+
 jobs:
   build-libvlc:
     runs-on: ubuntu-24.04
     timeout-minutes: 120
 
     steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
       - name: Install build dependencies
         run: |
           sudo apt-get update
@@ -60,3 +66,18 @@ jobs:
           name: libvlc-release-${{ inputs.abi }}-${{ inputs.laser_media_player_ref }}
           path: lmp/app/libs/libvlc-release.aar
           retention-days: 30
+
+      - name: Publish AAR to libvlc-aar-${{ inputs.abi }} release (auto-consumed by Android CI)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="libvlc-aar-${{ inputs.abi }}"
+          AAR="lmp/app/libs/libvlc-release.aar"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$AAR" --clobber
+          else
+            gh release create "$TAG" "$AAR" \
+              --title "Prebuilt libVLC 4 + liblaser AAR (${{ inputs.abi }})" \
+              --notes "Build natif libVLC 4 + liblaser (${{ inputs.laser_media_player_ref }}, ABI ${{ inputs.abi }}), consommé automatiquement par le workflow Android CI pour produire des APK avec support lecteur DVD USB." \
+              --prerelease
+          fi
