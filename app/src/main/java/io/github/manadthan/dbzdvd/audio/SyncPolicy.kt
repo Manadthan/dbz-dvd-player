@@ -110,4 +110,31 @@ class SyncPolicy(
             )
         }
     }
+
+    /**
+     * Stratégie de recalage pour un gros écart (zone HardSeek), sans boucle de seeks :
+     *  - FLAC en avance (drift < 0) de moins de [maxWaitMs] : simple pause de |drift| ms
+     *    (aucun seek, aucune latence, précision ~1 tick audio) ;
+     *  - FLAC en retard (ou très en avance) : seek volontairement en avance de
+     *    latence de seek estimée + marge, FLAC en pause ; la pause/attente finale absorbe le reste.
+     */
+    fun planHardCorrection(
+        targetFlacMs: Long,
+        driftMs: Long,
+        seekLatencyEstimateMs: Long,
+        maxWaitMs: Long = 3_000L,
+        seekMarginMs: Long = 150L,
+    ): HardCorrection = if (driftMs < 0 && -driftMs <= maxWaitMs) {
+        HardCorrection.Wait(-driftMs)
+    } else {
+        HardCorrection.Seek((targetFlacMs + seekLatencyEstimateMs + seekMarginMs).coerceAtLeast(0L))
+    }
+}
+
+sealed interface HardCorrection {
+    /** Mettre le FLAC en pause pendant [durationMs] puis reprendre. */
+    data class Wait(val durationMs: Long) : HardCorrection
+
+    /** Seek (FLAC en pause) vers [seekToMs], déjà compensé de la latence de seek. */
+    data class Seek(val seekToMs: Long) : HardCorrection
 }

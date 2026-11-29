@@ -20,6 +20,8 @@ import kotlinx.coroutines.flow.update
 
 private const val TAG = "DbzDvd/FlacSync"
 private const val PLL_TICK_MS = 200L
+private const val INITIAL_SEEK_LATENCY_MS = 400L
+private const val MAX_SEEK_LATENCY_MS = 3_000L
 
 data class FlacSyncTelemetry(
     val activeTrackId: String? = null,
@@ -30,12 +32,20 @@ data class FlacSyncTelemetry(
     val playbackSpeed: Float = 1.0f,
     val isReady: Boolean = false,
     val isPlaying: Boolean = false,
+    /** Nombre de seeks durs depuis le chargement de la piste (doit rester très bas). */
+    val hardSeekCount: Int = 0,
+    /** Latence de seek FLAC mesurée (SAF + recherche dans le FLAC). */
+    val seekLatencyMs: Long = INITIAL_SEEK_LATENCY_MS,
     val error: String? = null,
 )
 
 /**
  * Moteur audio secondaire (Media3 ExoPlayer) lisant les pistes FLAC externes
  * (Français VF ou Japonais Broadcast TV) en asservissement PLL sur l'horloge vidéo libVLC.
+ *
+ * Règle d'or : seule la boucle PLL ([tickPll]) décide des seeks/pauses/vitesses. Les seeks
+ * se font FLAC en pause, compensés de la latence mesurée, puis une courte pause absorbe
+ * le reliquat -> plus de boucle « seek -> BUFFERING -> READY -> seek ».
  *
  * Toutes les méthodes doivent être appelées sur le thread principal (Main Looper),
  * qui est aussi le thread de livraison des événements libVLC et ExoPlayer.
@@ -57,6 +67,13 @@ class FlacSyncEngine(context: Context) {
     private var inMenu: Boolean = true
     private var released: Boolean = false
 
+    /** Seek en cours : instant d'émission (pour mesurer la latence réelle). */
+    private var pendingSeekWallMs: Long? = null
+    private var seekLatencyEstMs: Long = INITIAL_SEEK_LATENCY_MS
+    /** Attente volontaire (FLAC en avance) : pas d'évaluation PLL avant cet instant. */
+    private var holdUntilWallMs: Long = 0L
+    private var hardSeekCount: Int = 0
+
     private val pllLoop = object : Runnable {
         override fun run() {
             if (released) return
@@ -65,19 +82,35 @@ class FlacSyncEngine(context: Context) {
         }
     }
 
+    private val resumeAfterHold = Runnable {
+        holdUntilWallMs = 0L
+        if (shouldPlayFlac() && exoPlayer.playbackState == Player.STATE_READY) {
+            exoPlayer.play()
+        }
+    }
+
     init {
+        exoPlayer.playWhenReady = false
         exoPlayer.addListener(object : Player.Listener {
             override fun onPlaybackStateChanged(playbackState: Int) {
                 val ready = playbackState == Player.STATE_READY
-                _telemetry.update { it.copy(isReady = ready) }
-                if (ready && shouldPlayFlac()) {
-                    forceAlignNow()
-                    exoPlayer.play()
+                if (ready) {
+                    pendingSeekWallMs?.let { issued ->
+                        val measured = SystemClock.elapsedRealtime() - issued
+                        // EMA 50 % : s'adapte vite à la vitesse réelle du stockage (SAF/microSD)
+                        seekLatencyEstMs = ((seekLatencyEstMs + measured) / 2).coerceIn(50L, MAX_SEEK_LATENCY_MS)
+                        pendingSeekWallMs = null
+                        Log.d(TAG, "Seek terminé en ${measured}ms (estimation=${seekLatencyEstMs}ms)")
+                    }
                 }
+                _telemetry.update { it.copy(isReady = ready, seekLatencyMs = seekLatencyEstMs) }
+                // PAS de seek ici (c'était la cause de la boucle) : on laisse la PLL décider.
+                if (ready) tickPll()
             }
 
             override fun onPlayerError(error: PlaybackException) {
                 Log.e(TAG, "Erreur lecteur FLAC : ${error.message}", error)
+                pendingSeekWallMs = null
                 _telemetry.update { it.copy(error = "Erreur FLAC : ${error.errorCodeName}") }
             }
         })
@@ -101,10 +134,18 @@ class FlacSyncEngine(context: Context) {
 
         if (!sameSource) {
             currentUri = uri
-            Log.i(TAG, "Chargement piste FLAC [${track.id}] : $uri")
+            cancelHold()
+            hardSeekCount = 0
+            // Position de départ déjà compensée de la latence d'ouverture : évite un 2e seek.
+            val startMs = syncPolicy.computeTargetFlacMs(
+                syncPolicy.estimateVideoMs(SystemClock.elapsedRealtime()), episode, track, userOffsetMs,
+            ) + seekLatencyEstMs + 150L
+            Log.i(TAG, "Chargement piste FLAC [${track.id}] @${startMs}ms : $uri")
+            exoPlayer.playWhenReady = false
             exoPlayer.stop()
-            exoPlayer.setMediaItem(MediaItem.fromUri(uri))
+            exoPlayer.setMediaItem(MediaItem.fromUri(uri), startMs)
             exoPlayer.playbackParameters = PlaybackParameters(track.rateFactor.toFloat(), 1.0f)
+            pendingSeekWallMs = SystemClock.elapsedRealtime()
             exoPlayer.prepare()
         }
 
@@ -112,16 +153,11 @@ class FlacSyncEngine(context: Context) {
             it.copy(
                 activeTrackId = track.id,
                 activeTrackLabel = track.label,
+                hardSeekCount = hardSeekCount,
                 error = null,
             )
         }
-
-        if (shouldPlayFlac()) {
-            forceAlignNow()
-            exoPlayer.play()
-        } else {
-            exoPlayer.pause()
-        }
+        tickPll()
     }
 
     /**
@@ -131,6 +167,7 @@ class FlacSyncEngine(context: Context) {
         if (released) return
         currentTrack = null
         currentUri = null
+        cancelHold()
         exoPlayer.pause()
         _telemetry.update {
             it.copy(
@@ -145,33 +182,30 @@ class FlacSyncEngine(context: Context) {
 
     fun setUserOffsetAdjustmentMs(offsetMs: Long) {
         userOffsetMs = offsetMs
-        if (shouldPlayFlac()) {
-            tickPll()
-        }
+        tickPll()
     }
 
     fun onMenuStateChanged(inDvdMenu: Boolean) {
         inMenu = inDvdMenu
         if (inMenu) {
+            cancelHold()
             exoPlayer.pause()
             syncPolicy.reset()
             _telemetry.update { it.copy(isPlaying = false, driftMs = 0L) }
-        } else if (shouldPlayFlac()) {
-            forceAlignNow()
-            exoPlayer.play()
+        } else {
+            tickPll()
         }
     }
 
     fun onVideoPlayStateChanged(playing: Boolean) {
+        if (videoPlaying == playing) return
         videoPlaying = playing
-        if (shouldPlayFlac()) {
-            if (!exoPlayer.isPlaying) {
-                forceAlignNow()
-                exoPlayer.play()
-            }
-        } else {
+        if (!playing) {
+            cancelHold()
             if (exoPlayer.isPlaying) exoPlayer.pause()
             _telemetry.update { it.copy(isPlaying = false) }
+        } else {
+            tickPll()
         }
     }
 
@@ -184,32 +218,41 @@ class FlacSyncEngine(context: Context) {
         if (released || inMenu) return
         syncPolicy.reset()
         syncPolicy.onVlcTimeChanged(targetVideoMs, SystemClock.elapsedRealtime())
-        if (shouldPlayFlac()) {
-            forceAlignNow()
-        }
+        cancelHold()
+        tickPll()
     }
 
     private fun shouldPlayFlac(): Boolean =
         !released && !inMenu && videoPlaying && currentTrack != null && currentEpisode != null && currentUri != null
 
-    private fun forceAlignNow() {
-        val ep = currentEpisode ?: return
-        val tr = currentTrack ?: return
-        val estVideo = syncPolicy.estimateVideoMs(SystemClock.elapsedRealtime())
-        val targetMs = syncPolicy.computeTargetFlacMs(estVideo, ep, tr, userOffsetMs)
+    private fun cancelHold() {
+        holdUntilWallMs = 0L
+        mainHandler.removeCallbacks(resumeAfterHold)
+    }
+
+    private fun seekPaused(targetMs: Long) {
+        exoPlayer.pause()
+        pendingSeekWallMs = SystemClock.elapsedRealtime()
+        hardSeekCount++
         exoPlayer.seekTo(targetMs)
-        exoPlayer.playbackParameters = PlaybackParameters(tr.rateFactor.toFloat(), 1.0f)
     }
 
     private fun tickPll() {
-        if (!shouldPlayFlac() || exoPlayer.playbackState != Player.STATE_READY) {
-            _telemetry.update { it.copy(isPlaying = exoPlayer.isPlaying) }
+        if (released) return
+        if (!shouldPlayFlac()) {
+            if (exoPlayer.isPlaying) exoPlayer.pause()
+            _telemetry.update { it.copy(isPlaying = false) }
             return
         }
+        val now = SystemClock.elapsedRealtime()
+        // Garde-fou : un seek "perdu" ne doit jamais bloquer la PLL.
+        pendingSeekWallMs?.let { if (exoPlayer.playbackState == Player.STATE_READY && now - it > 2 * MAX_SEEK_LATENCY_MS) pendingSeekWallMs = null }
+        // Seek/chargement en cours, ou attente volontaire : ne rien décider.
+        if (exoPlayer.playbackState != Player.STATE_READY || pendingSeekWallMs != null) return
+        if (now < holdUntilWallMs) return
+
         val ep = currentEpisode ?: return
         val tr = currentTrack ?: return
-
-        val now = SystemClock.elapsedRealtime()
         val flacPos = exoPlayer.currentPosition
         val action = syncPolicy.evaluate(
             wallClockMs = now,
@@ -218,34 +261,34 @@ class FlacSyncEngine(context: Context) {
             track = tr,
             userOffsetAdjustmentMs = userOffsetMs,
         )
-
-        val estVideo = syncPolicy.estimateVideoMs(now)
-        val targetMs = syncPolicy.computeTargetFlacMs(estVideo, ep, tr, userOffsetMs)
+        val targetMs = syncPolicy.computeTargetFlacMs(syncPolicy.estimateVideoMs(now), ep, tr, userOffsetMs)
         val driftMs = targetMs - flacPos
         var appliedSpeed = tr.rateFactor.toFloat()
 
         when (action) {
-            is SyncAction.HoldNominal -> {
-                appliedSpeed = action.speed
+            is SyncAction.HoldNominal, is SyncAction.NudgeSpeed -> {
+                appliedSpeed = if (action is SyncAction.NudgeSpeed) action.speed else (action as SyncAction.HoldNominal).speed
                 if (exoPlayer.playbackParameters.speed != appliedSpeed) {
                     exoPlayer.playbackParameters = PlaybackParameters(appliedSpeed, 1.0f)
                 }
-            }
-            is SyncAction.NudgeSpeed -> {
-                appliedSpeed = action.speed
-                if (exoPlayer.playbackParameters.speed != appliedSpeed) {
-                    exoPlayer.playbackParameters = PlaybackParameters(appliedSpeed, 1.0f)
-                }
+                if (!exoPlayer.isPlaying) exoPlayer.play()
             }
             is SyncAction.HardSeek -> {
-                Log.d(TAG, "Recalage dur FLAC : drift=${action.driftMs}ms -> seekTo(${action.targetFlacMs}ms)")
-                exoPlayer.seekTo(action.targetFlacMs)
-                exoPlayer.playbackParameters = PlaybackParameters(tr.rateFactor.toFloat(), 1.0f)
+                exoPlayer.playbackParameters = PlaybackParameters(appliedSpeed, 1.0f)
+                when (val c = syncPolicy.planHardCorrection(targetMs, driftMs, seekLatencyEstMs)) {
+                    is HardCorrection.Wait -> {
+                        Log.d(TAG, "FLAC en avance de ${-driftMs}ms -> pause ${c.durationMs}ms")
+                        exoPlayer.pause()
+                        holdUntilWallMs = now + c.durationMs
+                        mainHandler.removeCallbacks(resumeAfterHold)
+                        mainHandler.postDelayed(resumeAfterHold, c.durationMs)
+                    }
+                    is HardCorrection.Seek -> {
+                        Log.d(TAG, "Recalage FLAC : drift=${driftMs}ms -> seekTo(${c.seekToMs}ms) [lat≈${seekLatencyEstMs}ms]")
+                        seekPaused(c.seekToMs)
+                    }
+                }
             }
-        }
-
-        if (!exoPlayer.isPlaying) {
-            exoPlayer.play()
         }
 
         _telemetry.update {
@@ -255,6 +298,8 @@ class FlacSyncEngine(context: Context) {
                 driftMs = driftMs,
                 playbackSpeed = appliedSpeed,
                 isPlaying = exoPlayer.isPlaying,
+                hardSeekCount = hardSeekCount,
+                seekLatencyMs = seekLatencyEstMs,
             )
         }
     }
@@ -263,6 +308,7 @@ class FlacSyncEngine(context: Context) {
         if (released) return
         released = true
         mainHandler.removeCallbacks(pllLoop)
+        mainHandler.removeCallbacks(resumeAfterHold)
         exoPlayer.release()
     }
 }

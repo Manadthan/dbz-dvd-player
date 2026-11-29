@@ -144,7 +144,7 @@ fun PlayerScreen(
                             else -> Color(0xFFF87171)
                         }
                         Text(
-                            text = "Drift ${"%+d".format(drift)} ms (${"%.3fx".format(ui.syncTelemetry.playbackSpeed)})",
+                            text = "Drift ${"%+d".format(drift)} ms (${"%.3fx".format(ui.syncTelemetry.playbackSpeed)}) · seeks ${ui.syncTelemetry.hardSeekCount} · lat ${ui.syncTelemetry.seekLatencyMs} ms",
                             color = driftColor,
                             style = MaterialTheme.typography.labelMedium,
                             fontWeight = FontWeight.SemiBold,

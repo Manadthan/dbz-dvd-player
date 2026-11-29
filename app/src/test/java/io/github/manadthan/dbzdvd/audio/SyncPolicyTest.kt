@@ -115,4 +115,16 @@ class SyncPolicyTest {
         )
         assertEquals(10_120L, target)
     }
+
+    @Test
+    fun flacAheadIsCorrectedByWaitingNotSeeking() {
+        val c = SyncPolicy().planHardCorrection(targetFlacMs = 60_000L, driftMs = -400L, seekLatencyEstimateMs = 900L)
+        assertEquals(HardCorrection.Wait(400L), c)
+    }
+
+    @Test
+    fun flacBehindSeeksAheadByMeasuredLatency() {
+        val c = SyncPolicy().planHardCorrection(targetFlacMs = 60_000L, driftMs = 5_000L, seekLatencyEstimateMs = 900L)
+        assertEquals(HardCorrection.Seek(60_000L + 900L + 150L), c)
+    }
 }
