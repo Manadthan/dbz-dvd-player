@@ -127,4 +127,34 @@ class SyncPolicyTest {
         val c = SyncPolicy().planHardCorrection(targetFlacMs = 60_000L, driftMs = 5_000L, seekLatencyEstimateMs = 900L)
         assertEquals(HardCorrection.Seek(60_000L + 900L + 150L), c)
     }
+
+    @Test
+    fun lateTimeChangedEventIsSmoothedNotReanchored() {
+        val policy = SyncPolicy()
+        policy.onVlcTimeChanged(vlcTimeMs = 10_000L, wallClockMs = 1_000L)
+        // Événement livré 400 ms en retard (thread principal occupé) : la vidéo semble à
+        // 10_250 alors que l'horloge prédit 10_650. Avant : réancrage brutal (-400 ms) ->
+        // recalage dur audible. Maintenant : lissage (35 % du delta seulement).
+        policy.onVlcTimeChanged(vlcTimeMs = 10_250L, wallClockMs = 1_650L)
+        assertEquals(10_650L - 140L, policy.estimateVideoMs(1_650L))
+    }
+
+    @Test
+    fun realJumpStillReanchorsImmediately() {
+        val policy = SyncPolicy()
+        policy.onVlcTimeChanged(vlcTimeMs = 10_000L, wallClockMs = 1_000L)
+        policy.onVlcTimeChanged(vlcTimeMs = 300_000L, wallClockMs = 1_250L)
+        assertEquals(300_000L, policy.estimateVideoMs(1_250L))
+    }
+
+    @Test
+    fun driftUnderHardThresholdIsCaughtUpBySpeedNotCut() {
+        val policy = SyncPolicy()
+        policy.onVlcTimeChanged(vlcTimeMs = 10_000L, wallClockMs = 1_000L)
+        // Target = 10_120 ; FLAC à 9_920 -> drift = +200 ms : plus de coupure, vitesse accrue.
+        val action = policy.evaluate(1_000L, 9_920L, singleTitleEp, frTrack)
+        assertTrue(action is SyncAction.NudgeSpeed)
+        val speed = (action as SyncAction.NudgeSpeed).speed
+        assertTrue("speed=$speed", speed > 1.005f && speed <= 1.03f)
+    }
 }

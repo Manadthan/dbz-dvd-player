@@ -73,8 +73,10 @@ Pour chaque épisode d'un DVD, l'utilisateur peut choisir librement entre :
    ```
 4. **Boucle d'asservissement (toutes les 200 ms)** sur l'écart `driftMs = targetFlacMs - flacPlayer.currentPosition` :
    - **`|driftMs| < 20 ms`** (zone morte) : vitesse nominale `track.rateFactor` (`1.000f`). Imperceptible à l'oreille.
-   - **`20 ms ≤ |driftMs| < 150 ms`** (rattrapage doux) : micro-ajustement de vitesse `track.rateFactor * (1.0 ± 0.005)` (`pitch = 1.0f`). Corrige une dérive de 100 ms en ~20 s **sans clic ni coupure**.
-   - **`|driftMs| ≥ 150 ms`** (recalage dur) : `flacPlayer.seekTo(targetFlacMs)` immédiat (seek utilisateur, saut de chapitre, buffering DVD).
+   - **`20 ms ≤ |driftMs| < 250 ms`** (rattrapage doux) : ajustement de vitesse proportionnel `track.rateFactor * (1.0 ± r)`, `r = |drift| / 12 s` borné à 0,5..3 % et quantifié par pas de 0,5 % (`pitch = 1.0f`). **Sans clic ni coupure**.
+   - **`|driftMs| ≥ 250 ms`** (recalage dur) : FLAC en avance → courte pause ; FLAC en retard → seek FLAC en pause, compensé de la latence mesurée, puis démarrage unique une fois aligné (seek utilisateur, saut de chapitre, vrai blocage DVD).
+
+> Le lissage de l'ancre ne réancre brutalement qu'au-delà de 1 s d'écart : un `TimeChanged` livré en retard (thread principal occupé) ne fait plus reculer l'horloge vidéo. Aucune I/O (SAF) ne doit être faite dans le chemin `TimeChanged`.
 
 ### Gestion des transitions DVD
 
@@ -82,7 +84,8 @@ Pour chaque épisode d'un DVD, l'utilisateur peut choisir librement entre :
 | :--- | :--- |
 | `inMenu == true` | Pause FLAC, `vlc.volume = 100` (son des menus DVD) |
 | Entrée dans un titre/épisode mappé (mode FLAC) | `vlc.volume = 0`, charge le FLAC sélectionné, seek à `targetFlacMs`, démarre la boucle PLL |
-| `MediaPlayer.Event.Paused` ou `Buffering < 100%` | Pause FLAC immédiate |
+| `MediaPlayer.Event.Paused` | Pause FLAC immédiate |
+| `Buffering < 100%` | Pause FLAC seulement si le blocage dure > 600 ms sans `TimeChanged` (les micro-buffering DVD sont ignorés) |
 | `MediaPlayer.Event.Playing` | Reprend le FLAC et réancre l'horloge |
 | Changement de `player.title` ou de plage de chapitres (*Play All*) | Résout le nouvel épisode, recharge le FLAC correspondant |
 | Ajustement utilisateur `±50 ms` | Met à jour `offset_ms` de la piste active en direct et persiste dans DataStore |

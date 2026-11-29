@@ -21,7 +21,14 @@ import kotlinx.coroutines.flow.update
 private const val TAG = "DbzDvd/FlacSync"
 private const val PLL_TICK_MS = 200L
 private const val INITIAL_SEEK_LATENCY_MS = 400L
+private const val MIN_SEEK_LATENCY_MS = 250L
 private const val MAX_SEEK_LATENCY_MS = 3_000L
+/** Après un seek (FLAC en pause), avance max absorbée par une attente silencieuse. */
+private const val MAX_ALIGN_WAIT_MS = 3_000L
+/** Après un seek, retard au-delà duquel on re-seek au lieu de démarrer. */
+private const val HARD_RESEEK_BEHIND_MS = 250L
+/** Laisse l'AudioTrack démarrer avant la première décision PLL. */
+private const val POST_START_GRACE_MS = 300L
 
 data class FlacSyncTelemetry(
     val activeTrackId: String? = null,
@@ -94,31 +101,9 @@ class FlacSyncEngine(context: Context) {
         exoPlayer.addListener(object : Player.Listener {
             override fun onPlaybackStateChanged(playbackState: Int) {
                 val ready = playbackState == Player.STATE_READY
-                if (ready) {
-                    // PAS de mesure ici : un seek émis en pause se termine quasi
-                    // instantanément (STATE_READY sans rebuffering), ce qui effondrerait
-                    // l'EMA vers son plancher et sous-compenserait systématiquement
-                    // les recalages -> boucle de re-seeks audibles (~1 Hz).
-                    // La latence réelle est mesurée dans onIsPlayingChanged.
-                }
                 _telemetry.update { it.copy(isReady = ready, seekLatencyMs = seekLatencyEstMs) }
                 // PAS de seek ici (c'était la cause de la boucle) : on laisse la PLL décider.
                 if (ready) tickPll()
-            }
-
-            override fun onIsPlayingChanged(isPlaying: Boolean) {
-                if (!isPlaying || pendingSeekWallMs == null) return
-                val issued = pendingSeekWallMs ?: return
-                val measured = SystemClock.elapsedRealtime() - issued
-                // Plancher 250 ms : une sous-estimation coûte un re-seek audible,
-                // une surestimation est absorbée sans clic par un départ légèrement en avance.
-                seekLatencyEstMs = ((seekLatencyEstMs + measured) / 2).coerceIn(250L, MAX_SEEK_LATENCY_MS)
-                pendingSeekWallMs = null
-                Log.d(TAG, "Seek+reprise en ${measured}ms (estimation=${seekLatencyEstMs}ms)")
-                // Grâce : laisser la latence de reprise se consumer avant toute nouvelle décision PLL.
-                holdUntilWallMs = SystemClock.elapsedRealtime() + seekLatencyEstMs + 300L
-                mainHandler.removeCallbacks(resumeAfterHold)
-                mainHandler.postDelayed(resumeAfterHold, seekLatencyEstMs + 300L)
             }
 
             override fun onPlayerError(error: PlaybackException) {
@@ -258,23 +243,42 @@ class FlacSyncEngine(context: Context) {
             return
         }
         val now = SystemClock.elapsedRealtime()
-        // Garde-fou : un seek "perdu" ne doit jamais bloquer la PLL.
-        pendingSeekWallMs?.let { if (exoPlayer.playbackState == Player.STATE_READY && now - it > 2 * MAX_SEEK_LATENCY_MS) pendingSeekWallMs = null }
         // Seek/chargement en cours, ou attente volontaire : ne rien décider.
         if (exoPlayer.playbackState != Player.STATE_READY) return
         if (now < holdUntilWallMs) return
-        // Seek/chargement en cours : reprendre la lecture dès READY (la latence réelle
-        // sera mesurée à la reprise), mais ne rien décider d'autre.
-        if (pendingSeekWallMs != null) {
-            if (exoPlayer.playbackState == Player.STATE_READY && shouldPlayFlac() && !exoPlayer.playWhenReady) {
-                exoPlayer.playWhenReady = true
-                exoPlayer.play()
+
+        val ep = currentEpisode ?: return
+        val tr = currentTrack ?: return
+
+        // Seek/chargement terminé (READY, FLAC toujours en pause donc déjà silencieux) :
+        // on aligne AVANT de démarrer, en une seule fois. Avant, le FLAC repartait
+        // immédiatement en avance puis la PLL le remettait en pause -> double coupure.
+        pendingSeekWallMs?.let { issued ->
+            pendingSeekWallMs = null
+            val measured = now - issued
+            if (measured <= MAX_SEEK_LATENCY_MS) {
+                seekLatencyEstMs = ((seekLatencyEstMs + measured) / 2).coerceIn(MIN_SEEK_LATENCY_MS, MAX_SEEK_LATENCY_MS)
+            }
+            val target = syncPolicy.computeTargetFlacMs(syncPolicy.estimateVideoMs(now), ep, tr, userOffsetMs)
+            val aheadMs = exoPlayer.currentPosition - target
+            Log.d(TAG, "Seek prêt en ${measured}ms (estimation=${seekLatencyEstMs}ms), avance FLAC=${aheadMs}ms")
+            when {
+                aheadMs in 1..MAX_ALIGN_WAIT_MS -> {
+                    val waitMs = (aheadMs / tr.rateFactor).toLong().coerceAtLeast(1L)
+                    holdUntilWallMs = now + waitMs
+                    mainHandler.removeCallbacks(resumeAfterHold)
+                    mainHandler.postDelayed(resumeAfterHold, waitMs)
+                }
+                aheadMs <= 0 && -aheadMs < HARD_RESEEK_BEHIND_MS -> {
+                    // Léger retard : on démarre, le rattrapage de vitesse s'en charge.
+                    exoPlayer.play()
+                    holdUntilWallMs = now + POST_START_GRACE_MS
+                }
+                else -> seekPaused(target + seekLatencyEstMs + 150L)
             }
             return
         }
 
-        val ep = currentEpisode ?: return
-        val tr = currentTrack ?: return
         val flacPos = exoPlayer.currentPosition
         val action = syncPolicy.evaluate(
             wallClockMs = now,
@@ -296,7 +300,9 @@ class FlacSyncEngine(context: Context) {
                 if (!exoPlayer.isPlaying) exoPlayer.play()
             }
             is SyncAction.HardSeek -> {
-                exoPlayer.playbackParameters = PlaybackParameters(appliedSpeed, 1.0f)
+                if (exoPlayer.playbackParameters.speed != appliedSpeed) {
+                    exoPlayer.playbackParameters = PlaybackParameters(appliedSpeed, 1.0f)
+                }
                 when (val c = syncPolicy.planHardCorrection(targetMs, driftMs, seekLatencyEstMs)) {
                     is HardCorrection.Wait -> {
                         Log.d(TAG, "FLAC en avance de ${-driftMs}ms -> pause ${c.durationMs}ms")

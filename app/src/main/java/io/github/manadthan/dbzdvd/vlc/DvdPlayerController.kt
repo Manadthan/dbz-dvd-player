@@ -30,6 +30,7 @@ import org.videolan.libvlc.util.VLCVideoLayout
 import kotlin.math.roundToInt
 
 private const val TAG = "DbzDvd/Player"
+private const val BUFFERING_PAUSE_DEBOUNCE_MS = 600L
 
 enum class MenuNavAction { UP, DOWN, LEFT, RIGHT, ACTIVATE, ROOT_MENU }
 
@@ -101,6 +102,21 @@ class DvdPlayerController(
     private var resolvedTrackUris: Map<String, Uri> = emptyMap()
     private var selectedTrackId: String = prefs.preferredTrackId
     private var localPfd: ParcelFileDescriptor? = null
+
+    /**
+     * Cache de l'auto-découverte FLAC par Title DVD. Sans lui, chaque TimeChanged (~4/s)
+     * relançait un scan SAF récursif SUR LE THREAD PRINCIPAL : les événements libVLC
+     * arrivaient en retard, l'horloge vidéo interpolée sautait de plusieurs centaines de ms
+     * et la PLL déclenchait un recalage dur (pause/seek audible) toutes les 1-2 s.
+     */
+    private var autoDiscoveryCache: Pair<Int, EpisodeMapping?>? = null
+
+    /** Pause FLAC différée : on ignore les micro-Buffering libVLC (changement de cellule DVD). */
+    private var bufferingPausePending = false
+    private val bufferingPause = Runnable {
+        bufferingPausePending = false
+        flacEngine.onVideoPlayStateChanged(false)
+    }
 
     private val isLocalDvdIso: Boolean = when (source) {
         is PlaybackSource.LocalTestMedia -> {
@@ -348,6 +364,7 @@ class DvdPlayerController(
         if (closing) return
         closing = true
         mainHandler.removeCallbacks(telemetryPoller)
+        cancelBufferingPause()
         flacEngine.release()
 
         Thread({
@@ -388,13 +405,22 @@ class DvdPlayerController(
                 flacEngine.onVideoPlayStateChanged(false)
             }
             MediaPlayer.Event.Buffering -> {
+                // libVLC émet des Buffering < 100 % brefs pendant la lecture DVD (reset PCR
+                // aux changements de cellule/VOBU) sans que la vidéo ne s'arrête vraiment.
+                // Mettre le FLAC en pause à chacun d'eux = coupure audible. On ne pause que
+                // si le blocage dure (et TimeChanged annule la pause dès que la vidéo avance).
                 if (event.buffering < 100f) {
-                    flacEngine.onVideoPlayStateChanged(false)
-                } else if (mediaPlayer.isPlaying) {
-                    flacEngine.onVideoPlayStateChanged(true)
+                    if (!bufferingPausePending) {
+                        bufferingPausePending = true
+                        mainHandler.postDelayed(bufferingPause, BUFFERING_PAUSE_DEBOUNCE_MS)
+                    }
+                } else {
+                    cancelBufferingPause()
+                    if (mediaPlayer.isPlaying) flacEngine.onVideoPlayStateChanged(true)
                 }
             }
             MediaPlayer.Event.TimeChanged -> {
+                cancelBufferingPause()
                 val timeMs = event.timeChanged
                 _state.update { it.copy(timeMs = timeMs, currentChapterIndex = mediaPlayer.chapter) }
                 flacEngine.onVideoTimeChanged(timeMs)
@@ -473,7 +499,7 @@ class DvdPlayerController(
         val dvdTitle = mediaPlayer.title.takeIf { it > 0 } ?: return
         val localOverrides = localOverrideUris()
         val resolved = discEntry?.resolveEpisode(dvdTitle, timeMs)
-            ?: autoDiscoveredEpisode(dvdTitle)
+            ?: cachedAutoDiscoveredEpisode(dvdTitle)
             ?: fallbackOverrideEpisode(dvdTitle, localOverrides)
 
         if (resolved?.episode != currentEpisode?.episode || resolved?.dvdTitle != currentEpisode?.dvdTitle) {
@@ -498,6 +524,18 @@ class DvdPlayerController(
             if ("jp_broadcast_tv" in overrides) add(ExternalAudioTrack("jp_broadcast_tv", "Japonais Broadcast TV (FLAC)", "ja", "local_jp_tv.flac"))
         }
         return EpisodeMapping(episode = dvdTitle, dvdTitle = dvdTitle, externalAudioTracks = tracks)
+    }
+
+    private fun cachedAutoDiscoveredEpisode(dvdTitle: Int): EpisodeMapping? {
+        autoDiscoveryCache?.let { (title, mapping) -> if (title == dvdTitle) return mapping }
+        val mapping = autoDiscoveredEpisode(dvdTitle)
+        autoDiscoveryCache = dvdTitle to mapping
+        return mapping
+    }
+
+    private fun cancelBufferingPause() {
+        bufferingPausePending = false
+        mainHandler.removeCallbacks(bufferingPause)
     }
 
     private fun autoDiscoveredEpisode(dvdTitle: Int): EpisodeMapping? {

@@ -12,10 +12,10 @@ sealed interface SyncAction {
     /** Dans la zone morte (< 20 ms) : vitesse nominale. */
     data class HoldNominal(val speed: Float) : SyncAction
 
-    /** Dérive légère (20..150 ms) : micro-ajustement de vitesse sans clic audio. */
+    /** Dérive légère (20..250 ms) : ajustement de vitesse proportionnel (0,5..3 %, pitch conservé), sans clic audio. */
     data class NudgeSpeed(val speed: Float, val driftMs: Long) : SyncAction
 
-    /** Écart important (>= 150 ms) : seek direct sur le lecteur FLAC. */
+    /** Écart important (>= 250 ms) : recalage dur (pause ou seek FLAC). */
     data class HardSeek(val targetFlacMs: Long, val driftMs: Long) : SyncAction
 }
 
@@ -27,8 +27,17 @@ sealed interface SyncAction {
  */
 class SyncPolicy(
     private val deadbandMs: Long = 20L,
-    private val hardSeekThresholdMs: Long = 150L,
-    private val nudgeRatio: Double = 0.005, // ±0,5 %
+    private val hardSeekThresholdMs: Long = 250L,
+    private val nudgeRatio: Double = 0.005, // ±0,5 % minimum
+    private val maxNudgeRatio: Double = 0.03, // ±3 % max (pitch conservé par Sonic)
+    /** Horizon de rattrapage doux : ratio = |drift| / horizon (borné). */
+    private val nudgeHorizonMs: Double = 12_000.0,
+    /**
+     * Au-delà de cet écart, un TimeChanged est un vrai saut (chapitre, seek) -> réancrage.
+     * En dessous, c'est du jitter / un événement livré en retard -> simple lissage, sinon
+     * un seul événement en retard faisait reculer l'horloge et déclenchait un recalage dur.
+     */
+    private val reanchorThresholdMs: Long = 1_000L,
 ) {
     private var anchorVideoMs: Long = 0L
     private var anchorWallMs: Long = 0L
@@ -52,7 +61,7 @@ class SyncPolicy(
         }
         val predicted = estimateVideoMs(wallClockMs)
         val delta = vlcTimeMs - predicted
-        if (abs(delta) >= hardSeekThresholdMs) {
+        if (abs(delta) >= reanchorThresholdMs) {
             // Saut brutal (seek, changement de chapitre) : réancrage immédiat.
             anchorVideoMs = vlcTimeMs
         } else {
@@ -96,16 +105,20 @@ class SyncPolicy(
         val targetMs = computeTargetFlacMs(estVideoMs, episode, track, userOffsetAdjustmentMs)
         val driftMs = targetMs - flacPositionMs // > 0 : FLAC en retard, < 0 : FLAC en avance
         val nominalSpeed = track.rateFactor.toFloat()
+        // Quantifié par pas de 0,5 % : chaque changement de PlaybackParameters re-vide le
+        // pipeline Sonic d'ExoPlayer, on évite donc de changer de vitesse à chaque tick.
+        val rawRatio = (abs(driftMs) / nudgeHorizonMs).coerceIn(nudgeRatio, maxNudgeRatio)
+        val ratio = (Math.round(rawRatio / nudgeRatio) * nudgeRatio).coerceIn(nudgeRatio, maxNudgeRatio)
 
         return when {
             abs(driftMs) < deadbandMs -> SyncAction.HoldNominal(nominalSpeed)
             abs(driftMs) >= hardSeekThresholdMs -> SyncAction.HardSeek(targetMs, driftMs)
             driftMs > 0 -> SyncAction.NudgeSpeed(
-                speed = (track.rateFactor * (1.0 + nudgeRatio)).toFloat(),
+                speed = (track.rateFactor * (1.0 + ratio)).toFloat(),
                 driftMs = driftMs,
             )
             else -> SyncAction.NudgeSpeed(
-                speed = (track.rateFactor * (1.0 - nudgeRatio)).toFloat(),
+                speed = (track.rateFactor * (1.0 - ratio)).toFloat(),
                 driftMs = driftMs,
             )
         }
