@@ -1,0 +1,113 @@
+package io.github.manadthan.dbzdvd.audio
+
+import io.github.manadthan.dbzdvd.catalog.EpisodeMapping
+import io.github.manadthan.dbzdvd.catalog.ExternalAudioTrack
+import kotlin.math.abs
+import kotlin.math.roundToLong
+
+/**
+ * Décision d'asservissement produite par la boucle PLL toutes les ~200 ms.
+ */
+sealed interface SyncAction {
+    /** Dans la zone morte (< 20 ms) : vitesse nominale. */
+    data class HoldNominal(val speed: Float) : SyncAction
+
+    /** Dérive légère (20..150 ms) : micro-ajustement de vitesse sans clic audio. */
+    data class NudgeSpeed(val speed: Float, val driftMs: Long) : SyncAction
+
+    /** Écart important (>= 150 ms) : seek direct sur le lecteur FLAC. */
+    data class HardSeek(val targetFlacMs: Long, val driftMs: Long) : SyncAction
+}
+
+/**
+ * Horloge vidéo interpolée + politique PLL 3 zones pour synchroniser un lecteur FLAC
+ * (VF ou JP Broadcast TV) sur le flux DVD-Video lu par libVLC 4.
+ *
+ * Pure Kotlin sans dépendance Android afin d'être facilement testable unitairement.
+ */
+class SyncPolicy(
+    private val deadbandMs: Long = 20L,
+    private val hardSeekThresholdMs: Long = 150L,
+    private val nudgeRatio: Double = 0.005, // ±0,5 %
+) {
+    private var anchorVideoMs: Long = 0L
+    private var anchorWallMs: Long = 0L
+    private var anchored: Boolean = false
+
+    fun reset() {
+        anchored = false
+        anchorVideoMs = 0L
+        anchorWallMs = 0L
+    }
+
+    /**
+     * Met à jour l'ancre à chaque événement libVLC MediaPlayer.Event.TimeChanged.
+     */
+    fun onVlcTimeChanged(vlcTimeMs: Long, wallClockMs: Long) {
+        if (!anchored) {
+            anchorVideoMs = vlcTimeMs
+            anchorWallMs = wallClockMs
+            anchored = true
+            return
+        }
+        val predicted = estimateVideoMs(wallClockMs)
+        val delta = vlcTimeMs - predicted
+        if (abs(delta) >= hardSeekThresholdMs) {
+            // Saut brutal (seek, changement de chapitre) : réancrage immédiat.
+            anchorVideoMs = vlcTimeMs
+        } else {
+            // Filtre passe-bas (EMA 35 %) pour lisser le jitter des callbacks libVLC.
+            anchorVideoMs = predicted + (delta * 0.35).roundToLong()
+        }
+        anchorWallMs = wallClockMs
+    }
+
+    fun estimateVideoMs(wallClockMs: Long): Long {
+        if (!anchored) return 0L
+        return anchorVideoMs + (wallClockMs - anchorWallMs).coerceAtLeast(0L)
+    }
+
+    /**
+     * Calcule la position cible exacte dans le fichier FLAC actif.
+     */
+    fun computeTargetFlacMs(
+        estimatedVideoMs: Long,
+        episode: EpisodeMapping,
+        track: ExternalAudioTrack,
+        userOffsetAdjustmentMs: Long = 0L,
+    ): Long {
+        val episodeLocalMs = (estimatedVideoMs - episode.titleStartMs).coerceAtLeast(0L)
+        val offsetMs = track.effectiveOffsetMs(episodeLocalMs, userOffsetAdjustmentMs)
+        val scaled = (episodeLocalMs * track.rateFactor).roundToLong()
+        return (scaled + offsetMs).coerceAtLeast(0L)
+    }
+
+    /**
+     * Évalue l'action PLL à appliquer au lecteur FLAC (Media3 ExoPlayer).
+     */
+    fun evaluate(
+        wallClockMs: Long,
+        flacPositionMs: Long,
+        episode: EpisodeMapping,
+        track: ExternalAudioTrack,
+        userOffsetAdjustmentMs: Long = 0L,
+    ): SyncAction {
+        val estVideoMs = estimateVideoMs(wallClockMs)
+        val targetMs = computeTargetFlacMs(estVideoMs, episode, track, userOffsetAdjustmentMs)
+        val driftMs = targetMs - flacPositionMs // > 0 : FLAC en retard, < 0 : FLAC en avance
+        val nominalSpeed = track.rateFactor.toFloat()
+
+        return when {
+            abs(driftMs) < deadbandMs -> SyncAction.HoldNominal(nominalSpeed)
+            abs(driftMs) >= hardSeekThresholdMs -> SyncAction.HardSeek(targetMs, driftMs)
+            driftMs > 0 -> SyncAction.NudgeSpeed(
+                speed = (track.rateFactor * (1.0 + nudgeRatio)).toFloat(),
+                driftMs = driftMs,
+            )
+            else -> SyncAction.NudgeSpeed(
+                speed = (track.rateFactor * (1.0 - nudgeRatio)).toFloat(),
+                driftMs = driftMs,
+            )
+        }
+    }
+}

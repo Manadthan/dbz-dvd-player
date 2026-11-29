@@ -1,0 +1,66 @@
+{
+  "schema_version": 1,
+  "default_track_preference": ["fr_vf", "jp_broadcast_tv", "dvd_original"],
+  "discs": [
+    {
+      "disc_id": null,
+      "volume_id": "DRAGON_BALL_Z_1",
+      "volume_number": 1,
+      "title": "Dragon Ball Z — Pony Canyon Vol. 1 (Épisodes 1 à 6)",
+      "episodes": [
+        {
+          "episode": 1,
+          "dvd_title": 1,
+          "title_start_ms": 0,
+          "title_end_ms": null,
+          "external_audio_tracks": [
+            {
+              "id": "fr_vf",
+              "label": "Français (VF FLAC)",
+              "lang": "fr",
+              "audio_file": "FR/DBZ_001_FR_dragon_box_synced_Team_Mirolo.flac",
+              "offset_ms": 0,
+              "rate_factor": 1.0,
+              "segment_offsets": []
+            },
+            {
+              "id": "jp_broadcast_tv",
+              "label": "Japonais Broadcast TV (FLAC)",
+              "lang": "ja",
+              "audio_file": "JP_BROADCAST/DBZ_001_JP_broadcast_tv.flac",
+              "offset_ms": 0,
+              "rate_factor": 1.0,
+              "segment_offsets": []
+            }
+          ]
+        },
+        {
+          "episode": 2,
+          "dvd_title": 2,
+          "title_start_ms": 0,
+          "title_end_ms": null,
+          "external_audio_tracks": [
+            {
+              "id": "fr_vf",
+              "label": "Français (VF FLAC)",
+              "lang": "fr",
+              "audio_file": "FR/DBZ_002_FR_dragon_box_synced_Team_Mirolo.flac",
+              "offset_ms": 0,
+              "rate_factor": 1.0,
+              "segment_offsets": []
+            },
+            {
+              "id": "jp_broadcast_tv",
+              "label": "Japonais Broadcast TV (FLAC)",
+              "lang": "ja",
+              "audio_file": "JP_BROADCAST/DBZ_002_JP_broadcast_tv.flac",
+              "offset_ms": 0,
+              "rate_factor": 1.0,
+              "segment_offsets": []
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

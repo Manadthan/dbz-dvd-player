@@ -1,0 +1,62 @@
+name: Build libVLC 4 + liblaser AAR (ARM64)
+
+on:
+  workflow_dispatch:
+    inputs:
+      abi:
+        description: "Target Android ABI (arm64 par défaut pour Retroid Pocket 6 & Galaxy Tab S3)"
+        required: true
+        default: "arm64"
+        type: choice
+        options:
+          - arm64
+          - arm
+          - x86_64
+      laser_media_player_ref:
+        description: "Branche ou tag de liblaser/LaserMediaPlayer"
+        required: true
+        default: "v0.2.0"
+
+jobs:
+  build-libvlc:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+
+    steps:
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            git build-essential autoconf automake autopoint libtool gettext \
+            pkg-config cmake meson ninja-build nasm ant bison flex gperf ragel \
+            python3 curl unzip
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Install Android NDK r28
+        run: |
+          sdkmanager "ndk;28.0.13004108"
+          echo "ANDROID_NDK=$ANDROID_HOME/ndk/28.0.13004108" >> $GITHUB_ENV
+
+      - name: Checkout LaserMediaPlayer (with vlc & libvlcjni submodules)
+        run: |
+          git clone --depth 1 --branch "${{ inputs.laser_media_player_ref }}" \
+            --recurse-submodules --shallow-submodules \
+            https://github.com/liblaser/LaserMediaPlayer.git lmp
+
+      - name: Build libvlc-release.aar (${{ inputs.abi }})
+        working-directory: lmp
+        run: |
+          ./external/build-libvlc.sh -a "${{ inputs.abi }}"
+          ls -lh app/libs/libvlc-release.aar
+
+      - name: Upload libvlc-release.aar artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: libvlc-release-${{ inputs.abi }}-${{ inputs.laser_media_player_ref }}
+          path: lmp/app/libs/libvlc-release.aar
+          retention-days: 30

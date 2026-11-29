@@ -1,0 +1,125 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/Manadthan/dbz-dvd-player/blob/main/data/catalog.schema.json",
+  "title": "DBZ Pony Canyon DVD Catalog",
+  "description": "Table de correspondance entre les DVD japonais Dragon Ball Z Pony Canyon et les pistes audio FLAC externes (VF, JP Broadcast TV, etc.).",
+  "type": "object",
+  "required": ["schema_version", "discs"],
+  "properties": {
+    "schema_version": {
+      "type": "integer",
+      "const": 1
+    },
+    "default_track_preference": {
+      "type": "array",
+      "description": "Ordre de préférence des pistes audio à sélectionner automatiquement au lancement d'un épisode.",
+      "items": { "type": "string" },
+      "default": ["fr_vf", "jp_broadcast_tv", "dvd_original"]
+    },
+    "discs": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["volume_number", "episodes"],
+        "properties": {
+          "disc_id": {
+            "type": ["string", "null"],
+            "description": "Identifiant DISC_ID_META remonté par liblaser / libdvdread (rempli lors de la calibration)."
+          },
+          "volume_id": {
+            "type": ["string", "null"],
+            "description": "Label UDF du disque remonté par laser_disc_identify()."
+          },
+          "volume_number": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 49
+          },
+          "title": {
+            "type": "string"
+          },
+          "episodes": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["episode", "dvd_title", "external_audio_tracks"],
+              "properties": {
+                "episode": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 291
+                },
+                "dvd_title": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "description": "Numéro de titre DVD (base 1, tel que reporté par dvdnav/EPISODES_META)."
+                },
+                "title_start_ms": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "default": 0,
+                  "description": "Position de départ de l'épisode dans le titre DVD (0 si 1 titre = 1 épisode, > 0 en mode Play All)."
+                },
+                "title_end_ms": {
+                  "type": ["integer", "null"],
+                  "minimum": 0,
+                  "description": "Position de fin optionnelle dans un titre Play All."
+                },
+                "external_audio_tracks": {
+                  "type": "array",
+                  "description": "Liste des pistes audio FLAC externes sélectionnables pour cet épisode.",
+                  "items": {
+                    "type": "object",
+                    "required": ["id", "label", "lang", "audio_file"],
+                    "properties": {
+                      "id": {
+                        "type": "string",
+                        "description": "Identifiant stable de la piste (ex: fr_vf, jp_broadcast_tv)."
+                      },
+                      "label": {
+                        "type": "string",
+                        "description": "Libellé affiché dans le sélecteur audio de l'application."
+                      },
+                      "lang": {
+                        "type": "string",
+                        "description": "Code langue ISO 639-1 (ex: fr, ja)."
+                      },
+                      "audio_file": {
+                        "type": "string",
+                        "description": "Chemin relatif dans le dossier FLAC configuré sur la tablette / microSD."
+                      },
+                      "offset_ms": {
+                        "type": "integer",
+                        "default": 0,
+                        "description": "Décalage initial mesuré en millisecondes (positif = avance le FLAC par rapport au DVD)."
+                      },
+                      "rate_factor": {
+                        "type": "number",
+                        "default": 1.0,
+                        "minimum": 0.95,
+                        "maximum": 1.05,
+                        "description": "Facteur de vitesse optionnel (utile pour compenser une légère dérive d'horloge sur certains enregistrements Broadcast TV analogiques)."
+                      },
+                      "segment_offsets": {
+                        "type": "array",
+                        "description": "Corrections d'offset par segment (ex: après un eyecatch de mi-épisode si le montage diffère).",
+                        "items": {
+                          "type": "object",
+                          "required": ["from_video_ms", "offset_ms"],
+                          "properties": {
+                            "from_video_ms": { "type": "integer", "minimum": 0 },
+                            "offset_ms": { "type": "integer" }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

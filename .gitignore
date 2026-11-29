@@ -1,0 +1,31 @@
+# Android / Gradle
+.gradle/
+build/
+app/build/
+local.properties
+keystore.properties
+*.apk
+*.aab
+*.jks
+*.keystore
+
+# Precompiled native AAR (fetched from CI or built locally)
+app/libs/*.aar
+
+# IDE
+.idea/
+*.iml
+.vscode/
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+
+# OS / Media files (never commit copyrighted audio/video)
+.DS_Store
+*.flac
+*.vob
+*.iso
+*.mkv
+*.mp4
