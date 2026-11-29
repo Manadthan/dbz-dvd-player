@@ -1,0 +1,118 @@
+package io.github.manadthan.dbzdvd.audio
+
+import io.github.manadthan.dbzdvd.catalog.EpisodeMapping
+import io.github.manadthan.dbzdvd.catalog.ExternalAudioTrack
+import io.github.manadthan.dbzdvd.catalog.SegmentOffset
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class SyncPolicyTest {
+
+    private val frTrack = ExternalAudioTrack(
+        id = "fr_vf",
+        label = "Français (VF FLAC)",
+        lang = "fr",
+        audioFile = "FR/DBZ_001_FR.flac",
+        offsetMs = 120L,
+        rateFactor = 1.0,
+    )
+
+    private val jpBroadcastTrack = ExternalAudioTrack(
+        id = "jp_broadcast_tv",
+        label = "Japonais Broadcast TV (FLAC)",
+        lang = "ja",
+        audioFile = "JP_BROADCAST/DBZ_001_JP_TV.flac",
+        offsetMs = -40L,
+        rateFactor = 1.0005,
+        segmentOffsets = listOf(
+            SegmentOffset(fromVideoMs = 600_000L, offsetMs = 110L),
+        ),
+    )
+
+    private val singleTitleEp = EpisodeMapping(episode = 1, dvdTitle = 1, titleStartMs = 0L)
+    private val playAllEp2 = EpisodeMapping(episode = 2, dvdTitle = 1, titleStartMs = 1_440_000L)
+
+    @Test
+    fun deadbandHoldsNominalSpeed() {
+        val policy = SyncPolicy()
+        policy.onVlcTimeChanged(vlcTimeMs = 10_000L, wallClockMs = 1_000L)
+
+        // Est video à t=1_100 -> 10_100 ms ; target FLAC = 10_100 + 120 = 10_220 ms
+        val action = policy.evaluate(
+            wallClockMs = 1_100L,
+            flacPositionMs = 10_210L, // drift = +10 ms (< 20 ms deadband)
+            episode = singleTitleEp,
+            track = frTrack,
+        )
+        assertTrue(action is SyncAction.HoldNominal)
+        assertEquals(1.0f, (action as SyncAction.HoldNominal).speed, 1e-5f)
+    }
+
+    @Test
+    fun moderateLagNudgesSpeedUpWithoutHardSeek() {
+        val policy = SyncPolicy()
+        policy.onVlcTimeChanged(vlcTimeMs = 10_000L, wallClockMs = 1_000L)
+
+        // Target FLAC = 10_120 ms ; FLAC est à 10_060 ms -> drift = +60 ms
+        val action = policy.evaluate(
+            wallClockMs = 1_000L,
+            flacPositionMs = 10_060L,
+            episode = singleTitleEp,
+            track = frTrack,
+        )
+        assertTrue(action is SyncAction.NudgeSpeed)
+        val nudge = action as SyncAction.NudgeSpeed
+        assertEquals(1.005f, nudge.speed, 1e-5f)
+        assertEquals(60L, nudge.driftMs)
+    }
+
+    @Test
+    fun largeDriftTriggersHardSeek() {
+        val policy = SyncPolicy()
+        policy.onVlcTimeChanged(vlcTimeMs = 50_000L, wallClockMs = 2_000L)
+
+        val action = policy.evaluate(
+            wallClockMs = 2_000L,
+            flacPositionMs = 10_000L,
+            episode = singleTitleEp,
+            track = frTrack,
+        )
+        assertTrue(action is SyncAction.HardSeek)
+        assertEquals(50_120L, (action as SyncAction.HardSeek).targetFlacMs)
+    }
+
+    @Test
+    fun jpBroadcastTrackAppliesRateFactorAndEyecatchSegmentOffset() {
+        val policy = SyncPolicy()
+        // Avant l'eyecatch (100_000 ms) : scaled = 100_050, offset = -40 -> 100_010 ms
+        val beforeEyecatch = policy.computeTargetFlacMs(
+            estimatedVideoMs = 100_000L,
+            episode = singleTitleEp,
+            track = jpBroadcastTrack,
+        )
+        assertEquals(100_010L, beforeEyecatch)
+
+        // Après l'eyecatch (700_000 ms) : scaled = 700_350, segment offset = +110, userAdj = +20 -> 700_480 ms
+        val afterEyecatch = policy.computeTargetFlacMs(
+            estimatedVideoMs = 700_000L,
+            episode = singleTitleEp,
+            track = jpBroadcastTrack,
+            userOffsetAdjustmentMs = 20L,
+        )
+        assertEquals(700_480L, afterEyecatch)
+    }
+
+    @Test
+    fun playAllEpisodeSubtractsTitleStartOffset() {
+        val policy = SyncPolicy()
+        // Dans un titre Play All, l'épisode 2 démarre à 24:00 (1_440_000 ms)
+        // À t_video = 1_450_000 ms -> episodeLocalMs = 10_000 ms + 120 ms offset = 10_120 ms
+        val target = policy.computeTargetFlacMs(
+            estimatedVideoMs = 1_450_000L,
+            episode = playAllEp2,
+            track = frTrack,
+        )
+        assertEquals(10_120L, target)
+    }
+}

@@ -1,0 +1,536 @@
+package io.github.manadthan.dbzdvd.vlc
+
+import android.content.Context
+import android.net.Uri
+import android.os.Handler
+import android.os.Looper
+import android.util.Log
+import android.view.MotionEvent
+import android.view.Surface
+import io.github.manadthan.dbzdvd.audio.FlacSyncEngine
+import io.github.manadthan.dbzdvd.audio.FlacSyncTelemetry
+import io.github.manadthan.dbzdvd.catalog.CatalogRepository
+import io.github.manadthan.dbzdvd.catalog.DiscEntry
+import io.github.manadthan.dbzdvd.catalog.EpisodeMapping
+import io.github.manadthan.dbzdvd.catalog.ExternalAudioTrack
+import io.github.manadthan.dbzdvd.storage.UserPrefsStore
+import io.github.manadthan.dbzdvd.video.GlVideoFilterView
+import io.github.manadthan.dbzdvd.video.VideoFilterConfig
+import io.github.manadthan.dbzdvd.video.VideoFilterPreset
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import org.videolan.libvlc.Media
+import org.videolan.libvlc.MediaPlayer
+import org.videolan.libvlc.util.VLCVideoLayout
+import kotlin.math.roundToInt
+
+private const val TAG = "DbzDvd/Player"
+
+enum class MenuNavAction { UP, DOWN, LEFT, RIGHT, ACTIVATE, ROOT_MENU }
+
+sealed interface PlaybackSource {
+    /** DVD physique via liblaser (avec ou sans menus). */
+    data class PhysicalDvd(
+        val mrl: String,
+        val withMenus: Boolean,
+        val discId: String?,
+        val volumeId: String?,
+    ) : PlaybackSource
+
+    /** Fichier local de test (ISO / VOB / MP4) pour valider synchro FLAC & shaders sans lecteur DVD. */
+    data class LocalTestMedia(
+        val uri: Uri,
+        val displayTitle: String,
+        val episodeNumber: Int = 1,
+        val overrideFrFlacUri: Uri? = null,
+        val overrideJpBroadcastFlacUri: Uri? = null,
+    ) : PlaybackSource
+}
+
+data class AudioOptionUi(
+    val id: String,
+    val label: String,
+    val isExternalFlac: Boolean,
+    val available: Boolean,
+)
+
+data class PlayerUiState(
+    val titleLabel: String = "",
+    val isPlaying: Boolean = false,
+    val inMenu: Boolean = false,
+    val currentTitleIndex: Int = -1,
+    val currentChapterIndex: Int = -1,
+    val chapterCount: Int = 0,
+    val timeMs: Long = 0L,
+    val lengthMs: Long = 0L,
+    val activeEpisodeNumber: Int? = null,
+    val audioOptions: List<AudioOptionUi> = listOf(
+        AudioOptionUi("dvd_original", "DVD Original (JP)", isExternalFlac = false, available = true),
+    ),
+    val selectedAudioId: String = "dvd_original",
+    val userOffsetMs: Long = 0L,
+    val syncTelemetry: FlacSyncTelemetry = FlacSyncTelemetry(),
+    val videoConfig: VideoFilterConfig = VideoFilterConfig(),
+    val useGlShader: Boolean = true,
+    val errorMessage: String? = null,
+    val ended: Boolean = false,
+)
+
+/**
+ * Contrôleur principal orchestrant libVLC 4 (vidéo + menus dvdnav),
+ * FlacSyncEngine (pistes FR VF & JP Broadcast TV) et les filtres vidéo temps réel.
+ */
+class DvdPlayerController(
+    private val context: Context,
+    private val vlcEngine: VlcEngine,
+    private val catalogRepository: CatalogRepository,
+    private val prefs: UserPrefsStore,
+    private val source: PlaybackSource,
+) {
+    private val mediaPlayer = MediaPlayer(vlcEngine.libVlc)
+    private val flacEngine = FlacSyncEngine(context)
+    private val mainHandler = Handler(Looper.getMainLooper())
+
+    private var discEntry: DiscEntry? = null
+    private var currentEpisode: EpisodeMapping? = null
+    private var resolvedTrackUris: Map<String, Uri> = emptyMap()
+    private var selectedTrackId: String = prefs.preferredTrackId
+
+    private var videoLayout: VLCVideoLayout? = null
+    private var glFilterView: GlVideoFilterView? = null
+    private var started = false
+    private var closing = false
+    private var finished = false
+
+    private val _state = MutableStateFlow(
+        PlayerUiState(
+            titleLabel = when (source) {
+                is PlaybackSource.PhysicalDvd -> source.volumeId ?: "DVD Dragon Ball Z"
+                is PlaybackSource.LocalTestMedia -> source.displayTitle
+            },
+            videoConfig = VideoFilterConfig.fromPreset(prefs.videoPreset),
+            useGlShader = prefs.useGlShader,
+            selectedAudioId = selectedTrackId,
+        ),
+    )
+    val state: StateFlow<PlayerUiState> = _state.asStateFlow()
+
+    private val telemetryPoller = object : Runnable {
+        override fun run() {
+            if (finished) return
+            _state.update { it.copy(syncTelemetry = flacEngine.telemetry.value) }
+            mainHandler.postDelayed(this, 250L)
+        }
+    }
+
+    init {
+        if (source is PlaybackSource.PhysicalDvd) {
+            val catalog = catalogRepository.loadCatalog(prefs.flacTreeUri)
+            discEntry = catalog.findDisc(source.discId, source.volumeId)
+        }
+    }
+
+    fun attachStandardLayout(layout: VLCVideoLayout) {
+        if (finished || videoLayout === layout) return
+        detachOutputs()
+        videoLayout = layout
+        mediaPlayer.attachViews(layout, null, true, false)
+        mediaPlayer.videoScale = MediaPlayer.ScaleType.SURFACE_BEST_FIT
+        startIfNeeded()
+    }
+
+    fun attachGlSurface(view: GlVideoFilterView, surface: Surface) {
+        if (finished) return
+        glFilterView = view
+        val vout = mediaPlayer.vlcVout
+        if (vout.areViewsAttached()) vout.detachViews()
+        vout.setVideoSurface(surface, null)
+        vout.attachViews()
+        val effectiveFilter = if (_state.value.inMenu) _state.value.videoConfig.forDvdMenu() else _state.value.videoConfig
+        view.updateFilterConfig(effectiveFilter)
+        startIfNeeded()
+    }
+
+    fun detachOutputs() {
+        if (finished) return
+        videoLayout = null
+        glFilterView = null
+        if (mediaPlayer.vlcVout.areViewsAttached()) {
+            mediaPlayer.detachViews()
+        }
+    }
+
+    private fun startIfNeeded() {
+        if (started || finished) return
+        started = true
+
+        val filterCfg = _state.value.videoConfig
+        val media = when (source) {
+            is PlaybackSource.PhysicalDvd -> Media(vlcEngine.libVlc, Uri.parse(source.mrl))
+            is PlaybackSource.LocalTestMedia -> Media(vlcEngine.libVlc, source.uri)
+        }
+
+        filterCfg.toVlcMediaOptions(limitDriveSpeed2x = prefs.limitDriveSpeed2x).forEach { opt ->
+            media.addOption(opt)
+        }
+        media.addOption(":menu-language=ja")
+        media.addOption(":audio-language=ja")
+        media.setHWDecoderEnabled(!filterCfg.softwareMpeg2, false)
+
+        mediaPlayer.media = media
+        media.release()
+        mediaPlayer.setVideoTitleDisplay(MediaPlayer.Position.Disable, 0)
+        mediaPlayer.setEventListener(::onVlcEvent)
+        mediaPlayer.play()
+
+        mainHandler.post(telemetryPoller)
+
+        if (source is PlaybackSource.LocalTestMedia) {
+            setupLocalTestEpisode(source)
+        }
+    }
+
+    fun togglePlayPause() {
+        if (finished) return
+        if (mediaPlayer.isPlaying) mediaPlayer.pause() else mediaPlayer.play()
+    }
+
+    fun seekBy(deltaMs: Long) {
+        if (finished || _state.value.inMenu) return
+        val length = mediaPlayer.length
+        val target = (mediaPlayer.time + deltaMs).let {
+            if (length > 0) it.coerceIn(0L, length - 1L) else it.coerceAtLeast(0L)
+        }
+        mediaPlayer.time = target
+        flacEngine.onVideoSeeked(target)
+        _state.update { it.copy(timeMs = target) }
+    }
+
+    fun nextChapter() {
+        if (finished || _state.value.inMenu) return
+        val next = mediaPlayer.chapter + 1
+        val count = mediaPlayer.getChapters(-1)?.size ?: 0
+        if (next in 0 until count) {
+            mediaPlayer.chapter = next
+        }
+    }
+
+    fun previousChapter() {
+        if (finished || _state.value.inMenu) return
+        val prev = mediaPlayer.chapter - 1
+        if (prev >= 0) {
+            mediaPlayer.chapter = prev
+        } else {
+            seekBy(-mediaPlayer.time)
+        }
+    }
+
+    fun navigateMenu(action: MenuNavAction) {
+        if (finished) return
+        if (action == MenuNavAction.ROOT_MENU) {
+            mediaPlayer.title = 0
+            return
+        }
+        val nav = when (action) {
+            MenuNavAction.UP -> MediaPlayer.Navigate.Up
+            MenuNavAction.DOWN -> MediaPlayer.Navigate.Down
+            MenuNavAction.LEFT -> MediaPlayer.Navigate.Left
+            MenuNavAction.RIGHT -> MediaPlayer.Navigate.Right
+            MenuNavAction.ACTIVATE -> MediaPlayer.Navigate.Activate
+            MenuNavAction.ROOT_MENU -> return
+        }
+        mediaPlayer.navigate(nav)
+    }
+
+    /**
+     * Transmet un clic tactile dans un menu DVD aux coordonnées exactes de la surface libVLC.
+     */
+    fun tapMenu(viewX: Float, viewY: Float, viewWidth: Int, viewHeight: Int) {
+        if (finished || !_state.value.inMenu) return
+        val rect = glFilterView?.currentVideoRect()
+        val vx: Int
+        val vy: Int
+        if (rect != null && rect.width() > 0 && rect.height() > 0) {
+            if (!rect.contains(viewX.roundToInt(), viewY.roundToInt())) return
+            vx = ((viewX - rect.left) / rect.width() * 720f).roundToInt().coerceIn(0, 719)
+            vy = ((viewY - rect.top) / rect.height() * 480f).roundToInt().coerceIn(0, 479)
+        } else {
+            if (viewWidth <= 0 || viewHeight <= 0) return
+            vx = viewX.roundToInt().coerceIn(0, viewWidth - 1)
+            vy = viewY.roundToInt().coerceIn(0, viewHeight - 1)
+        }
+        val vout = mediaPlayer.vlcVout
+        vout.sendMouseEvent(MotionEvent.ACTION_DOWN, 0, vx, vy)
+        vout.sendMouseEvent(MotionEvent.ACTION_UP, 0, vx, vy)
+    }
+
+    /**
+     * Bascule instantanément entre DVD Original (JP), VF FLAC et JP Broadcast TV FLAC.
+     */
+    fun selectAudioTrack(trackId: String) {
+        selectedTrackId = trackId
+        prefs.preferredTrackId = trackId
+        _state.update { it.copy(selectedAudioId = trackId) }
+        applyActiveAudioSelection()
+    }
+
+    /**
+     * Calibre l'offset audio en direct (ex: -50 ms / +50 ms / -10 ms / +10 ms)
+     * et sauvegarde la correction pour cet épisode et cette piste.
+     */
+    fun nudgeOffsetMs(deltaMs: Long) {
+        val ep = currentEpisode ?: return
+        if (selectedTrackId == "dvd_original") return
+        val newOffset = _state.value.userOffsetMs + deltaMs
+        prefs.saveUserOffsetMs(discStorageKey(), ep.episode, selectedTrackId, newOffset)
+        _state.update { it.copy(userOffsetMs = newOffset) }
+        flacEngine.setUserOffsetAdjustmentMs(newOffset)
+    }
+
+    fun selectVideoPreset(preset: VideoFilterPreset) {
+        prefs.videoPreset = preset
+        val cfg = VideoFilterConfig.fromPreset(preset)
+        _state.update { it.copy(videoConfig = cfg) }
+        val effective = if (_state.value.inMenu) cfg.forDvdMenu() else cfg
+        glFilterView?.updateFilterConfig(effective)
+    }
+
+    fun close(onStopped: () -> Unit = {}) {
+        if (closing) return
+        closing = true
+        mainHandler.removeCallbacks(telemetryPoller)
+        flacEngine.release()
+
+        Thread({
+            try {
+                mediaPlayer.stop()
+            } catch (e: Exception) {
+                Log.w(TAG, "Erreur stop libVLC", e)
+            }
+            mainHandler.post {
+                if (!finished) {
+                    finished = true
+                    mediaPlayer.setEventListener(null)
+                    if (mediaPlayer.vlcVout.areViewsAttached()) {
+                        mediaPlayer.detachViews()
+                    }
+                    mediaPlayer.release()
+                }
+                onStopped()
+            }
+        }, "DbzPlayerStop").start()
+    }
+
+    private fun onVlcEvent(event: MediaPlayer.Event) {
+        if (finished || closing) return
+        when (event.type) {
+            MediaPlayer.Event.Playing -> {
+                _state.update { it.copy(isPlaying = true, errorMessage = null) }
+                refreshDvdState()
+                flacEngine.onVideoPlayStateChanged(true)
+            }
+            MediaPlayer.Event.Paused -> {
+                _state.update { it.copy(isPlaying = false) }
+                flacEngine.onVideoPlayStateChanged(false)
+            }
+            MediaPlayer.Event.Buffering -> {
+                if (event.buffering < 100f) {
+                    flacEngine.onVideoPlayStateChanged(false)
+                } else if (mediaPlayer.isPlaying) {
+                    flacEngine.onVideoPlayStateChanged(true)
+                }
+            }
+            MediaPlayer.Event.TimeChanged -> {
+                val timeMs = event.timeChanged
+                _state.update { it.copy(timeMs = timeMs, currentChapterIndex = mediaPlayer.chapter) }
+                flacEngine.onVideoTimeChanged(timeMs)
+                if (source is PlaybackSource.PhysicalDvd) {
+                    checkEpisodeTransition(timeMs)
+                }
+            }
+            MediaPlayer.Event.LengthChanged -> {
+                _state.update { it.copy(lengthMs = event.lengthChanged) }
+                refreshDvdState()
+            }
+            MediaPlayer.Event.ESAdded, MediaPlayer.Event.ESSelected -> {
+                refreshDvdState()
+            }
+            MediaPlayer.Event.Vout -> {
+                glFilterView?.updateSourceSize(720, 480, 4f / 3f)
+            }
+            MediaPlayer.Event.EndReached -> {
+                _state.update { it.copy(isPlaying = false, ended = true) }
+                flacEngine.onVideoPlayStateChanged(false)
+            }
+            MediaPlayer.Event.EncounteredError -> {
+                _state.update {
+                    it.copy(
+                        isPlaying = false,
+                        errorMessage = "Erreur de lecture DVD/vidéo (vérifie l'alimentation du lecteur ou l'AAR liblaser)",
+                    )
+                }
+                flacEngine.onVideoPlayStateChanged(false)
+            }
+            MediaPlayer.Event.Stopped -> {
+                _state.update { it.copy(isPlaying = false) }
+                flacEngine.onVideoPlayStateChanged(false)
+            }
+        }
+    }
+
+    private fun refreshDvdState() {
+        val titleIdx = mediaPlayer.title
+        val chapters = mediaPlayer.getChapters(-1)
+        val isMenu = when (source) {
+            is PlaybackSource.LocalTestMedia -> false
+            is PlaybackSource.PhysicalDvd -> {
+                if (!source.withMenus) false
+                else {
+                    val titles = mediaPlayer.titles
+                    val currentTitle = titles?.getOrNull(titleIdx)
+                    currentTitle?.isMenu == true || (mediaPlayer.length <= 0L && titleIdx <= 0)
+                }
+            }
+        }
+
+        val previousMenu = _state.value.inMenu
+        _state.update {
+            it.copy(
+                inMenu = isMenu,
+                currentTitleIndex = titleIdx,
+                currentChapterIndex = mediaPlayer.chapter,
+                chapterCount = chapters?.size ?: 0,
+            )
+        }
+
+        if (previousMenu != isMenu) {
+            flacEngine.onMenuStateChanged(isMenu)
+            val cfg = _state.value.videoConfig
+            glFilterView?.updateFilterConfig(if (isMenu) cfg.forDvdMenu() else cfg)
+        }
+
+        if (isMenu) {
+            // Dans les menus japonais : toujours laisser le son natif du DVD actif !
+            mediaPlayer.volume = 100
+        } else if (source is PlaybackSource.PhysicalDvd) {
+            checkEpisodeTransition(mediaPlayer.time.coerceAtLeast(0L))
+        } else {
+            applyActiveAudioSelection()
+        }
+    }
+
+    private fun checkEpisodeTransition(timeMs: Long) {
+        val dvdTitle = mediaPlayer.title.takeIf { it > 0 } ?: return
+        val resolved = discEntry?.resolveEpisode(dvdTitle, timeMs)
+            ?: autoDiscoveredEpisode(dvdTitle)
+
+        if (resolved?.episode != currentEpisode?.episode || resolved?.dvdTitle != currentEpisode?.dvdTitle) {
+            currentEpisode = resolved
+            refreshAvailableTracksForCurrentEpisode()
+            applyActiveAudioSelection()
+        }
+    }
+
+    private fun autoDiscoveredEpisode(dvdTitle: Int): EpisodeMapping? {
+        val discovered = catalogRepository.discoverTracksForEpisode(prefs.flacTreeUri, dvdTitle)
+        if (discovered.isEmpty()) return null
+        return EpisodeMapping(
+            episode = dvdTitle,
+            dvdTitle = dvdTitle,
+            externalAudioTracks = discovered,
+        )
+    }
+
+    private fun setupLocalTestEpisode(local: PlaybackSource.LocalTestMedia) {
+        val tracks = mutableListOf<ExternalAudioTrack>()
+        val directUris = mutableMapOf<String, Uri>()
+
+        if (local.overrideFrFlacUri != null) {
+            tracks.add(ExternalAudioTrack("fr_vf", "Français (VF FLAC)", "fr", "local_fr.flac"))
+            directUris["fr_vf"] = local.overrideFrFlacUri
+        }
+        if (local.overrideJpBroadcastFlacUri != null) {
+            tracks.add(ExternalAudioTrack("jp_broadcast_tv", "Japonais Broadcast TV (FLAC)", "ja", "local_jp_tv.flac"))
+            directUris["jp_broadcast_tv"] = local.overrideJpBroadcastFlacUri
+        }
+        if (tracks.isEmpty()) {
+            tracks.addAll(catalogRepository.discoverTracksForEpisode(prefs.flacTreeUri, local.episodeNumber))
+        }
+
+        currentEpisode = EpisodeMapping(
+            episode = local.episodeNumber,
+            dvdTitle = 1,
+            externalAudioTracks = tracks,
+        )
+        refreshAvailableTracksForCurrentEpisode(directUris)
+        flacEngine.onMenuStateChanged(false)
+        applyActiveAudioSelection()
+    }
+
+    private fun refreshAvailableTracksForCurrentEpisode(directOverrides: Map<String, Uri> = emptyMap()) {
+        val ep = currentEpisode
+        val uriMap = mutableMapOf<String, Uri>()
+        val options = mutableListOf(
+            AudioOptionUi("dvd_original", "DVD Original (JP)", isExternalFlac = false, available = true),
+        )
+
+        ep?.externalAudioTracks?.forEach { track ->
+            val resolvedUri = directOverrides[track.id]
+                ?: catalogRepository.resolveFlacUri(prefs.flacTreeUri, track.audioFile)
+            if (resolvedUri != null) {
+                uriMap[track.id] = resolvedUri
+            }
+            options.add(
+                AudioOptionUi(
+                    id = track.id,
+                    label = track.label,
+                    isExternalFlac = true,
+                    available = resolvedUri != null,
+                ),
+            )
+        }
+
+        resolvedTrackUris = uriMap
+        _state.update {
+            it.copy(
+                activeEpisodeNumber = ep?.episode,
+                audioOptions = options,
+            )
+        }
+    }
+
+    private fun applyActiveAudioSelection() {
+        if (_state.value.inMenu) {
+            mediaPlayer.volume = 100
+            return
+        }
+        val ep = currentEpisode
+        val track = ep?.externalAudioTracks?.firstOrNull { it.id == selectedTrackId }
+        val uri = track?.let { resolvedTrackUris[it.id] }
+
+        if (selectedTrackId == "dvd_original" || ep == null || track == null || uri == null) {
+            flacEngine.useDvdOriginal()
+            mediaPlayer.volume = 100
+            _state.update { it.copy(userOffsetMs = 0L) }
+            return
+        }
+
+        // Coupe le son natif du DVD tout en conservant le flux audio interne comme horloge PCR stable
+        mediaPlayer.volume = 0
+        val savedOffset = prefs.getUserOffsetMs(discStorageKey(), ep.episode, track.id)
+        _state.update { it.copy(userOffsetMs = savedOffset) }
+        flacEngine.loadExternalTrack(
+            episode = ep,
+            track = track,
+            uri = uri,
+            userOffsetAdjustmentMs = savedOffset,
+        )
+    }
+
+    private fun discStorageKey(): String = when (source) {
+        is PlaybackSource.PhysicalDvd -> source.discId ?: source.volumeId ?: "dvd_unknown"
+        is PlaybackSource.LocalTestMedia -> "local_test"
+    }
+}
