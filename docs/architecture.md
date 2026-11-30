@@ -72,9 +72,9 @@ Pour chaque épisode d'un DVD, l'utilisateur peut choisir librement entre :
    targetFlacMs   = round(episodeLocalMs * track.rateFactor) + activeOffsetMs
    ```
 4. **Boucle d'asservissement (toutes les 200 ms)** sur l'écart `driftMs = targetFlacMs - flacPlayer.currentPosition` :
-   - **`|driftMs| < 20 ms`** (zone morte) : vitesse nominale `track.rateFactor` (`1.000f`). Imperceptible à l'oreille.
-   - **`20 ms ≤ |driftMs| < 250 ms`** (rattrapage doux) : ajustement de vitesse proportionnel `track.rateFactor * (1.0 ± r)`, `r = |drift| / 12 s` borné à 0,5..3 % et quantifié par pas de 0,5 % (`pitch = 1.0f`). **Sans clic ni coupure**.
-   - **`|driftMs| ≥ 250 ms`** (recalage dur) : FLAC en avance → courte pause ; FLAC en retard → seek FLAC en pause, compensé de la latence mesurée, puis démarrage unique une fois aligné (seek utilisateur, saut de chapitre, vrai blocage DVD).
+   - **`|driftMs| < 45 ms`** (zone morte) : vitesse nominale `track.rateFactor` (`1.000f`). Imperceptible à l'oreille, évite d'activer Sonic.
+   - **`45 ms ≤ |driftMs| < 250 ms`** (rattrapage doux) : ajustement de vitesse proportionnel `track.rateFactor * (1.0 ± r)`, `r = |drift| / 12 s` borné à 0,5..3 % et quantifié par pas de 0,5 % (`pitch = 1.0f`). **Sans clic ni coupure**.
+   - **`|driftMs| ≥ 250 ms`** (recalage dur) : FLAC en avance → courte pause ; FLAC en retard → seek FLAC en pause, compensé de la latence mesurée, puis démarrage unique une fois aligné (seek utilisateur, saut de chapitre, vrai blocage DVD). La latence de seek n'est mesurée que quand la position FLAC a réellement atteint la cible du seek (±250 ms) : sinon la mesure ne capterait que le délai du tick PLL (~200 ms) et chaque seek atterrirait en retard, provoquant un re-seek toutes les 1-2 s (coupures audibles).
 
 > Le lissage de l'ancre ne réancre brutalement qu'au-delà de 1 s d'écart : un `TimeChanged` livré en retard (thread principal occupé) ne fait plus reculer l'horloge vidéo. Aucune I/O (SAF) ne doit être faite dans le chemin `TimeChanged`.
 
