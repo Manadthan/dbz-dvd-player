@@ -79,6 +79,8 @@ class FlacSyncEngine(context: Context) {
 
     /** Seek en cours : instant d'émission (pour mesurer la latence réelle). */
     private var pendingSeekWallMs: Long? = null
+    /** Cible du seek en cours : permet de détecter que le seek est réellement arrivé. */
+    private var pendingSeekTargetMs: Long = 0L
     private var seekLatencyEstMs: Long = INITIAL_SEEK_LATENCY_MS
     /** Attente volontaire (FLAC en avance) : pas d'évaluation PLL avant cet instant. */
     private var holdUntilWallMs: Long = 0L
@@ -147,6 +149,7 @@ class FlacSyncEngine(context: Context) {
             exoPlayer.setMediaItem(MediaItem.fromUri(uri), startMs)
             exoPlayer.playbackParameters = PlaybackParameters(track.rateFactor.toFloat(), 1.0f)
             pendingSeekWallMs = SystemClock.elapsedRealtime()
+            pendingSeekTargetMs = startMs
             exoPlayer.prepare()
         }
 
@@ -245,6 +248,7 @@ class FlacSyncEngine(context: Context) {
     private fun seekPaused(targetMs: Long) {
         exoPlayer.pause()
         pendingSeekWallMs = SystemClock.elapsedRealtime()
+        pendingSeekTargetMs = targetMs
         hardSeekCount++
         exoPlayer.seekTo(targetMs)
     }
@@ -268,10 +272,18 @@ class FlacSyncEngine(context: Context) {
         // on aligne AVANT de démarrer, en une seule fois. Avant, le FLAC repartait
         // immédiatement en avance puis la PLL le remettait en pause -> double coupure.
         pendingSeekWallMs?.let { issued ->
+            // On ne consomme le seek que quand la position FLAC a réellement atteint la cible
+            // (ou en timeout) : sinon la « latence mesurée » ne serait que le délai du tick
+            // (<= 200 ms, clampé à 250 ms) alors qu'un vrai seek SAF+FLAC fait 400-1000 ms ->
+            // seeks compensés trop courts, FLAC atterri en retard, re-seek toutes les 1-2 s.
+            val landed = syncPolicy.hasSeekLanded(pendingSeekTargetMs, exoPlayer.currentPosition)
+            if (!landed && now - issued < MAX_SEEK_LATENCY_MS) return
             pendingSeekWallMs = null
             val measured = now - issued
-            if (measured <= MAX_SEEK_LATENCY_MS) {
-                seekLatencyEstMs = ((seekLatencyEstMs + measured) / 2).coerceIn(MIN_SEEK_LATENCY_MS, MAX_SEEK_LATENCY_MS)
+            if (landed && measured <= MAX_SEEK_LATENCY_MS) {
+                seekLatencyEstMs = syncPolicy.updateSeekLatencyEstimate(
+                    seekLatencyEstMs, measured, MIN_SEEK_LATENCY_MS, MAX_SEEK_LATENCY_MS,
+                )
             }
             val target = syncPolicy.computeTargetFlacMs(syncPolicy.estimateVideoMs(now), ep, tr, userOffsetMs)
             val aheadMs = exoPlayer.currentPosition - target

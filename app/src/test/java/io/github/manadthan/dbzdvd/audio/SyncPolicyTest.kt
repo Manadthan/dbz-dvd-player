@@ -4,6 +4,7 @@ import io.github.manadthan.dbzdvd.catalog.EpisodeMapping
 import io.github.manadthan.dbzdvd.catalog.ExternalAudioTrack
 import io.github.manadthan.dbzdvd.catalog.SegmentOffset
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -145,6 +146,31 @@ class SyncPolicyTest {
         policy.onVlcTimeChanged(vlcTimeMs = 10_000L, wallClockMs = 1_000L)
         policy.onVlcTimeChanged(vlcTimeMs = 300_000L, wallClockMs = 1_250L)
         assertEquals(300_000L, policy.estimateVideoMs(1_250L))
+    }
+
+    @Test
+    fun seekIsLandedOnlyWhenPositionReachesTarget() {
+        val policy = SyncPolicy()
+        assertTrue(policy.hasSeekLanded(seekTargetMs = 10_000L, currentPositionMs = 10_000L))
+        assertTrue(policy.hasSeekLanded(seekTargetMs = 10_000L, currentPositionMs = 10_200L))
+        assertTrue(policy.hasSeekLanded(seekTargetMs = 10_000L, currentPositionMs = 9_800L))
+        // Position encore à l'ancienne valeur (seek pas arrivé) : pas « landed ».
+        assertFalse(policy.hasSeekLanded(seekTargetMs = 10_000L, currentPositionMs = 9_000L))
+    }
+
+    @Test
+    fun seekLatencyEstimateRisesWithRealMeasurementInsteadOfStickingToMinimum() {
+        val policy = SyncPolicy()
+        // Avant : la mesure ne captait que le délai du tick PLL (<= 200 ms), clampé à 250 ms,
+        // alors qu'un vrai seek SAF+FLAC fait ~600 ms -> seeks compensés trop courts.
+        val est = policy.updateSeekLatencyEstimate(
+            currentEstimateMs = 250L, measuredMs = 600L, minMs = 250L, maxMs = 3_000L,
+        )
+        assertEquals(425L, est)
+        assertTrue(est > 250L)
+        // Clamp haut et bas.
+        assertEquals(3_000L, policy.updateSeekLatencyEstimate(2_900L, 9_000L, 250L, 3_000L))
+        assertEquals(250L, policy.updateSeekLatencyEstimate(250L, 10L, 250L, 3_000L))
     }
 
     @Test

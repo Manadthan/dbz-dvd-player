@@ -43,6 +43,16 @@ class SyncPolicy(
     private var anchorWallMs: Long = 0L
     private var anchored: Boolean = false
 
+    companion object {
+        /**
+         * Tolérance « seek arrivé » : la position FLAC est considérée comme ayant atteint la
+         * cible du seek quand elle est à ±[SEEK_LANDED_TOLERANCE_MS] de celle-ci. Un hard seek
+         * vise toujours à au moins ~400 ms de l'ancienne position, donc une position ancienne
+         * ne peut pas être confondue avec un seek arrivé.
+         */
+        const val SEEK_LANDED_TOLERANCE_MS = 250L
+    }
+
     fun reset() {
         anchored = false
         anchorVideoMs = 0L
@@ -75,6 +85,23 @@ class SyncPolicy(
         if (!anchored) return 0L
         return anchorVideoMs + (wallClockMs - anchorWallMs).coerceAtLeast(0L)
     }
+
+    /**
+     * Vrai si un seek vers [seekTargetMs] est réellement arrivé : la position courante du
+     * lecteur FLAC est à moins de [toleranceMs] de la cible. Tant que ce n'est pas le cas,
+     * mesurer la « latence » ne donnerait que le délai du tick PLL (<= 200 ms), clampé au
+     * minimum : les seeks seraient compensés trop courts, le FLAC atterrirait en retard et
+     * la PLL re-seekerait toutes les 1-2 s (coupures audibles).
+     */
+    fun hasSeekLanded(
+        seekTargetMs: Long,
+        currentPositionMs: Long,
+        toleranceMs: Long = SEEK_LANDED_TOLERANCE_MS,
+    ): Boolean = abs(currentPositionMs - seekTargetMs) <= toleranceMs
+
+    /** Moyenne mobile (50/50) de la latence de seek mesurée, clampée dans [minMs, maxMs]. */
+    fun updateSeekLatencyEstimate(currentEstimateMs: Long, measuredMs: Long, minMs: Long, maxMs: Long): Long =
+        ((currentEstimateMs + measuredMs) / 2).coerceIn(minMs, maxMs)
 
     /**
      * Calcule la position cible exacte dans le fichier FLAC actif.
