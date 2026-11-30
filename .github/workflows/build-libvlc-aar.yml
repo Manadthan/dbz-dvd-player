@@ -90,7 +90,7 @@ jobs:
           LASER_REPO: ${{ vars.LASER_REPO || 'Manadthan/liblaser' }}
         run: |
           VLC=lmp/external/vlc
-          git clone --depth 1 "https://github.com/${LASER_REPO}.git" /tmp/liblaser-src
+          git clone --depth 1 --recurse-submodules --shallow-submodules "https://github.com/${LASER_REPO}.git" /tmp/liblaser-src
           mkdir -p "$VLC/contrib/tarballs"
           tar -cjf "$VLC/contrib/tarballs/liblaser-0.3.2.tar.bz2" \
             -C /tmp/liblaser-src --exclude=.git --transform 's,^\.,liblaser-0.3.2,' .
