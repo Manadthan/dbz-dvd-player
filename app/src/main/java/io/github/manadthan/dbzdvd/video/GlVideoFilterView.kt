@@ -159,25 +159,23 @@ private class DbzVideoRenderer(
     override fun onSurfaceCreated(gl: GL10?, eglConfig: EGLConfig?) {
         GLES30.glClearColor(0f, 0f, 0f, 1f)
 
-        val fragmentSource = context.assets.open("shaders/dbz_enhance.frag").bufferedReader().use { it.readText() }
-        programId = buildProgram(VERTEX_SHADER, fragmentSource)
+        programId = buildProgram(VERTEX_SHADER, loadFragmentShader())
         if (programId == 0) {
             Log.e(TAG, "Échec compilation shader dbz_enhance.frag")
-            return
+        } else {
+            uTextureLoc = GLES30.glGetUniformLocation(programId, "uTexture")
+            uTexMatrixLoc = GLES30.glGetUniformLocation(programId, "uTexMatrix")
+            uSourceSizeLoc = GLES30.glGetUniformLocation(programId, "uSourceSize")
+            uOverscanLoc = GLES30.glGetUniformLocation(programId, "uOverscan")
+            uCasStrengthLoc = GLES30.glGetUniformLocation(programId, "uCasStrength")
+            uColorGainLoc = GLES30.glGetUniformLocation(programId, "uColorGain")
+            uGammaLoc = GLES30.glGetUniformLocation(programId, "uGamma")
+            uBlackLiftLoc = GLES30.glGetUniformLocation(programId, "uBlackLift")
+            uSaturationLoc = GLES30.glGetUniformLocation(programId, "uSaturation")
+            uDebandStrengthLoc = GLES30.glGetUniformLocation(programId, "uDebandStrength")
+            uScanlineStrengthLoc = GLES30.glGetUniformLocation(programId, "uScanlineStrength")
+            uUseBicubicLoc = GLES30.glGetUniformLocation(programId, "uUseBicubic")
         }
-
-        uTextureLoc = GLES30.glGetUniformLocation(programId, "uTexture")
-        uTexMatrixLoc = GLES30.glGetUniformLocation(programId, "uTexMatrix")
-        uSourceSizeLoc = GLES30.glGetUniformLocation(programId, "uSourceSize")
-        uOverscanLoc = GLES30.glGetUniformLocation(programId, "uOverscan")
-        uCasStrengthLoc = GLES30.glGetUniformLocation(programId, "uCasStrength")
-        uColorGainLoc = GLES30.glGetUniformLocation(programId, "uColorGain")
-        uGammaLoc = GLES30.glGetUniformLocation(programId, "uGamma")
-        uBlackLiftLoc = GLES30.glGetUniformLocation(programId, "uBlackLift")
-        uSaturationLoc = GLES30.glGetUniformLocation(programId, "uSaturation")
-        uDebandStrengthLoc = GLES30.glGetUniformLocation(programId, "uDebandStrength")
-        uScanlineStrengthLoc = GLES30.glGetUniformLocation(programId, "uScanlineStrength")
-        uUseBicubicLoc = GLES30.glGetUniformLocation(programId, "uUseBicubic")
 
         val textures = IntArray(1)
         GLES30.glGenTextures(1, textures, 0)
@@ -196,6 +194,13 @@ private class DbzVideoRenderer(
         val surf = Surface(st)
         surface = surf
         onSurfaceCreated(surf)
+    }
+
+    private fun loadFragmentShader(): String = try {
+        context.assets.open(SHADER_ASSET_PATH).bufferedReader().use { it.readText() }
+    } catch (e: Exception) {
+        Log.w(TAG, "Asset $SHADER_ASSET_PATH illisible, repli sur le shader embarqué", e)
+        FALLBACK_FRAGMENT_SHADER
     }
 
     override fun onSurfaceChanged(gl: GL10?, width: Int, height: Int) {
@@ -308,6 +313,19 @@ private class DbzVideoRenderer(
     }
 
     companion object {
+        private const val SHADER_ASSET_PATH = "shaders/dbz_enhance.frag"
+
+        private const val FALLBACK_FRAGMENT_SHADER = """#version 300 es
+#extension GL_OES_EGL_image_external_essl3 : require
+precision highp float;
+uniform samplerExternalOES uTexture;
+in vec2 vTexCoord;
+out vec4 fragColor;
+void main() {
+    fragColor = texture(uTexture, vTexCoord);
+}
+"""
+
         private const val VERTEX_SHADER = """#version 300 es
 layout(location = 0) in vec2 aPosition;
 layout(location = 1) in vec2 aTexCoord;
