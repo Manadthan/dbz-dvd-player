@@ -35,6 +35,15 @@ class SyncPolicyTest {
     private val playAllEp2 = EpisodeMapping(episode = 2, dvdTitle = 1, titleStartMs = 1_440_000L)
 
     @Test
+    fun defaultV2ThresholdsAreContinuityFirst() {
+        val policy = SyncPolicy()
+        // Zone morte élargie + seuil dur abaissé + confirmation multi-ticks (V2).
+        assertEquals(80L, policy.deadbandMs)
+        assertEquals(500L, policy.hardSeekThresholdMs)
+        assertEquals(3, policy.hardSeekConfirmTicks)
+    }
+
+    @Test
     fun deadbandHoldsNominalSpeed() {
         val policy = SyncPolicy(driftAlpha = 1.0) // sans lissage pour ce test de valeur exacte
         policy.onVlcTimeChanged(vlcTimeMs = 10_000L, wallClockMs = 1_000L)
@@ -42,7 +51,7 @@ class SyncPolicyTest {
         // Est video à t=1_100 -> 10_100 ms ; target FLAC = 10_100 + 120 = 10_220 ms
         val action = policy.evaluate(
             wallClockMs = 1_100L,
-            flacPositionMs = 10_210L, // drift = +10 ms (< 20 ms deadband)
+            flacPositionMs = 10_210L, // drift = +10 ms (< 80 ms deadband V2)
             episode = singleTitleEp,
             track = frTrack,
         )
@@ -55,23 +64,23 @@ class SyncPolicyTest {
         val policy = SyncPolicy(driftAlpha = 1.0)
         policy.onVlcTimeChanged(vlcTimeMs = 10_000L, wallClockMs = 1_000L)
 
-        // Target FLAC = 10_120 ms ; FLAC est à 10_060 ms -> drift = +60 ms
+        // Target FLAC = 10_120 ms ; FLAC est à 10_020 ms -> drift = +100 ms (hors zone morte 80 ms)
         val action = policy.evaluate(
             wallClockMs = 1_000L,
-            flacPositionMs = 10_060L,
+            flacPositionMs = 10_020L,
             episode = singleTitleEp,
             track = frTrack,
         )
         assertTrue(action is SyncAction.NudgeSpeed)
         val nudge = action as SyncAction.NudgeSpeed
-        // horizon 8 s : ratio = 60/8000 = 0,0075 -> quantifié à 1 % -> vitesse 1,01
-        assertEquals(1.01f, nudge.speed, 1e-5f)
-        assertEquals(60L, nudge.driftMs)
+        // horizon 8 s : ratio = 100/8000 = 0,0125 -> quantifié à 1,5 % -> vitesse 1,015
+        assertEquals(1.015f, nudge.speed, 1e-5f)
+        assertEquals(100L, nudge.driftMs)
     }
 
     @Test
     fun largeDriftTriggersHardSeek() {
-        val policy = SyncPolicy(driftAlpha = 1.0)
+        val policy = SyncPolicy(driftAlpha = 1.0, hardSeekConfirmTicks = 1)
         policy.onVlcTimeChanged(vlcTimeMs = 50_000L, wallClockMs = 2_000L)
 
         val action = policy.evaluate(
@@ -81,7 +90,102 @@ class SyncPolicyTest {
             track = frTrack,
         )
         assertTrue(action is SyncAction.HardSeek)
-        assertEquals(50_120L, (action as SyncAction.HardSeek).targetFlacMs)
+        val hs = action as SyncAction.HardSeek
+        assertEquals(50_120L, hs.targetFlacMs)
+        assertEquals(40_120L, hs.driftMs)
+        assertEquals("sustained-behind", hs.reason)
+    }
+
+    @Test
+    fun hardSeekRequiresConsecutiveConfirmedTicks() {
+        val policy = SyncPolicy(driftAlpha = 1.0) // confirmation par défaut : 3 ticks
+        policy.onVlcTimeChanged(vlcTimeMs = 10_000L, wallClockMs = 1_000L)
+
+        // drift soutenu ~+600..1000 ms : les 2 premiers ticks ne doivent PAS faire de HardSeek
+        val a1 = policy.evaluate(1_000L, 9_520L, singleTitleEp, frTrack) // raw +600
+        val a2 = policy.evaluate(1_200L, 9_520L, singleTitleEp, frTrack) // raw +800
+        assertTrue(a1 is SyncAction.NudgeSpeed)
+        assertTrue(a2 is SyncAction.NudgeSpeed)
+        // 3e tick consécutif hors seuil : HardSeek confirmé
+        val a3 = policy.evaluate(1_400L, 9_520L, singleTitleEp, frTrack) // raw +1000
+        assertTrue(a3 is SyncAction.HardSeek)
+        assertEquals(3, (a3 as SyncAction.HardSeek).confirmedTicks)
+    }
+
+    @Test
+    fun singleSpikeNeverTriggersHardSeek() {
+        val policy = SyncPolicy(driftAlpha = 1.0) // confirmation 3 ticks par défaut
+        policy.onVlcTimeChanged(vlcTimeMs = 10_000L, wallClockMs = 1_000L)
+
+        // Pic isolé de +1000 ms (tick 1) puis retour à 0 : jamais de HardSeek.
+        val a1 = policy.evaluate(1_000L, 9_120L, singleTitleEp, frTrack)
+        assertTrue(a1 is SyncAction.NudgeSpeed) // oob=1 < 3
+        val a2 = policy.evaluate(1_200L, 10_320L, singleTitleEp, frTrack) // raw 0 -> oob retombe à 0
+        assertTrue(a2 is SyncAction.HoldNominal)
+        repeat(5) {
+            val a = policy.evaluate(1_400L + 200L * it, 10_520L + 200L * it, singleTitleEp, frTrack)
+            assertFalse(a is SyncAction.HardSeek)
+        }
+    }
+
+    @Test
+    fun cooldownAfterWaitBlocksImmediateRetrigger() {
+        val policy = SyncPolicy(driftAlpha = 1.0, hardSeekConfirmTicks = 1)
+        policy.onVlcTimeChanged(vlcTimeMs = 10_000L, wallClockMs = 1_000L)
+
+        // Tick 1 : drift +1000 -> HardSeek ; le moteur applique un Wait de 500 ms.
+        val a1 = policy.evaluate(1_000L, 9_120L, singleTitleEp, frTrack)
+        assertTrue(a1 is SyncAction.HardSeek)
+        policy.noteWaitIssued(durationMs = 500L, rawDriftMs = 1_000L, wallClockMs = 1_000L)
+
+        // Pendant wait + stabilisation (cooldown jusqu'à 2700 ms), même avec un drift brut
+        // toujours à +1000 ms, AUCUNE nouvelle correction dure : c'est la fin de la boucle
+        // « le moteur réagit à sa propre correction ».
+        val a2 = policy.evaluate(1_200L, 9_320L, singleTitleEp, frTrack)
+        val a3 = policy.evaluate(2_600L, 10_720L, singleTitleEp, frTrack)
+        assertTrue(a2 is SyncAction.NudgeSpeed)
+        assertTrue(a3 is SyncAction.NudgeSpeed)
+        // Cooldown écoulé : une dérive soutenue re-déclenche bien un HardSeek.
+        val a4 = policy.evaluate(2_800L, 10_920L, singleTitleEp, frTrack)
+        assertTrue(a4 is SyncAction.HardSeek)
+    }
+
+    @Test
+    fun beginSeekResetsFilterAndCooldownBlocksRetriggerAfterSeek() {
+        val policy = SyncPolicy(driftAlpha = 1.0, hardSeekConfirmTicks = 1)
+        policy.onVlcTimeChanged(vlcTimeMs = 10_000L, wallClockMs = 1_000L)
+
+        val a1 = policy.evaluate(1_000L, 9_120L, singleTitleEp, frTrack)
+        assertTrue(a1 is SyncAction.HardSeek)
+        // Le moteur émet le seek (suivi) puis constate l'atterrissage à t=1_600.
+        policy.beginSeek(targetMs = 20_120L, positionAtIssueMs = 9_120L, rawDriftMs = 1_000L, wallClockMs = 1_000L)
+        policy.onSeekLanded(1_600L)
+
+        // Le FLAC a sauté à 20_120 ms : drift brut énorme (-9200 ms), mais on est en cooldown
+        // post-seek -> aucune correction dure (sinon boucle de seeks successifs).
+        val a2 = policy.evaluate(1_800L, 20_120L, singleTitleEp, frTrack)
+        assertFalse(a2 is SyncAction.HardSeek)
+        assertEquals(0, policy.diagnostics(1_800L).outOfBandTicks)
+        assertTrue(policy.diagnostics(1_800L).cooldownRemainingMs > 0L)
+    }
+
+    @Test
+    fun trackedSeekIsNotValidatedByStaleReadyState() {
+        val policy = SyncPolicy()
+        // Petit seek (100 ms) : l'ancienne position est DANS la tolérance de la cible.
+        policy.beginSeek(targetMs = 10_100L, positionAtIssueMs = 10_000L, rawDriftMs = 100L, wallClockMs = 1_000L)
+        // Position inchangée (état READY obsolète, seek pas encore appliqué) : PAS arrivé.
+        assertFalse(policy.hasSeekLanded(10_000L))
+        // La position a réellement bougé (>= SEEK_MIN_MOVE_MS) et est dans la tolérance : arrivé.
+        assertTrue(policy.hasSeekLanded(10_060L))
+
+        // Seek passé par BUFFERING : pas d'exigence de déplacement, juste la tolérance.
+        policy.clearSeekTracking()
+        policy.beginSeek(targetMs = 20_000L, positionAtIssueMs = 10_000L, rawDriftMs = 10_000L, wallClockMs = 1_000L)
+        policy.noteSeekBuffering()
+        assertTrue(policy.seekWentThroughBuffering())
+        assertTrue(policy.hasSeekLanded(19_900L))
+        assertFalse(policy.hasSeekLanded(10_000L))
     }
 
     @Test
@@ -125,9 +229,23 @@ class SyncPolicyTest {
     }
 
     @Test
+    fun flacVeryAheadBeyondWaitCapSeeks() {
+        // Avance > maxWaitMs (2 s) : une pause de 2,5 s serait un trou audible -> seek.
+        val c = SyncPolicy().planHardCorrection(targetFlacMs = 60_000L, driftMs = -2_500L, seekLatencyEstimateMs = 900L)
+        assertEquals(HardCorrection.Seek(60_000L + 900L + 150L), c)
+    }
+
+    @Test
     fun flacBehindSeeksAheadByMeasuredLatency() {
         val c = SyncPolicy().planHardCorrection(targetFlacMs = 60_000L, driftMs = 5_000L, seekLatencyEstimateMs = 900L)
         assertEquals(HardCorrection.Seek(60_000L + 900L + 150L), c)
+    }
+
+    @Test
+    fun bufferedSeekTargetNeedsNoLatencyCompensation() {
+        // Seek dans la zone déjà bufferisée (latence 0 passée par l'appelant) : marge seule.
+        val c = SyncPolicy().planHardCorrection(targetFlacMs = 60_000L, driftMs = 5_000L, seekLatencyEstimateMs = 0L)
+        assertEquals(HardCorrection.Seek(60_000L + 150L), c)
     }
 
     @Test
@@ -185,11 +303,21 @@ class SyncPolicyTest {
     }
 
     @Test
+    fun seekLatencyEstimateUsesEmaAlphaWhenProvided() {
+        val policy = SyncPolicy()
+        // EMA alpha=0,35 (mesures bufferisées uniquement côté moteur) : 400 -> 505 avec 700 ms.
+        val est = policy.updateSeekLatencyEstimate(400L, 700L, 50L, 3_000L, alpha = 0.35)
+        assertEquals(505L, est)
+        // Plancher : le résultat ne descend jamais sous minMs.
+        assertEquals(50L, policy.updateSeekLatencyEstimate(50L, 0L, 50L, 3_000L, alpha = 0.35))
+    }
+
+    @Test
     fun singleNoiseSpikeIsSmoothedAndDoesNotHardSeek() {
         val policy = SyncPolicy() // driftAlpha = 0,3 par défaut
         policy.onVlcTimeChanged(vlcTimeMs = 10_000L, wallClockMs = 1_000L)
         // target = 10_120 ; FLAC à 9_120 -> drift brut +1000 ms (gros pic de bruit / blocage
-        // vidéo) : lissé à ~+300 ms < seuil 800 ms -> NudgeSpeed, PAS de HardSeek.
+        // vidéo) : lissé à ~+300 ms < seuil 500 ms -> NudgeSpeed, PAS de HardSeek.
         val action = policy.evaluate(1_000L, 9_120L, singleTitleEp, frTrack)
         assertTrue(action is SyncAction.NudgeSpeed)
     }
@@ -198,7 +326,8 @@ class SyncPolicyTest {
     fun sustainedDriftStillTriggersHardSeekAfterSmoothing() {
         val policy = SyncPolicy() // driftAlpha = 0,3 par défaut
         policy.onVlcTimeChanged(vlcTimeMs = 10_000L, wallClockMs = 1_000L)
-        // drift soutenu de +1000 ms : l'EMA converge vers 1000 >= 800 -> HardSeek après quelques ticks.
+        // drift soutenu de +1000 ms : l'EMA converge vers 1000 >= 500 -> HardSeek après
+        // confirmation (3 ticks consécutifs hors seuil).
         var action: SyncAction = SyncAction.HoldNominal(1.0f)
         repeat(12) { action = policy.evaluate(1_000L, 9_120L, singleTitleEp, frTrack) }
         assertTrue(action is SyncAction.HardSeek)
@@ -228,5 +357,20 @@ class SyncPolicyTest {
         assertTrue(action is SyncAction.NudgeSpeed)
         val speed = (action as SyncAction.NudgeSpeed).speed
         assertTrue("speed=$speed", speed > 1.005f && speed <= 1.03f)
+    }
+
+    @Test
+    fun diagnosticsExposeRawSmoothedDriftAndCooldown() {
+        val policy = SyncPolicy(driftAlpha = 1.0, hardSeekConfirmTicks = 1)
+        policy.onVlcTimeChanged(vlcTimeMs = 10_000L, wallClockMs = 1_000L)
+        val action = policy.evaluate(1_000L, 9_120L, singleTitleEp, frTrack) // raw +1000
+        assertTrue(action is SyncAction.HardSeek)
+        policy.noteWaitIssued(durationMs = 500L, rawDriftMs = 1_000L, wallClockMs = 1_000L)
+
+        val d = policy.diagnostics(1_600L)
+        assertEquals(1_000L, d.rawDriftMs)
+        assertEquals(0, d.outOfBandTicks)
+        assertEquals(1_100L, d.cooldownRemainingMs) // 2700 - 1600
+        assertFalse(d.seekTracked)
     }
 }
