@@ -207,6 +207,16 @@ class DvdPlayerController(
         }
     }
 
+    fun setGlShaderEnabled(enabled: Boolean) {
+        if (finished) return
+        prefs.useGlShader = enabled
+        _state.update { it.copy(useGlShader = enabled) }
+    }
+
+    fun onGlSurfaceDestroyed(view: GlVideoFilterView) {
+        if (glFilterView === view) detachOutputs()
+    }
+
     private fun startIfNeeded() {
         if (started || finished) return
         started = true
