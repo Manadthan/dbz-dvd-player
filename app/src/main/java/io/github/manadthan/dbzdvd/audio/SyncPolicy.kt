@@ -41,6 +41,12 @@ data class SyncDiagnostics(
     val cooldownRemainingMs: Long = 0L,
     val seekTracked: Boolean = false,
     val seekWentThroughBuffering: Boolean = false,
+    /** Ticks consécutifs hors zone morte (confirmation avant toute correction de vitesse, V2.1). */
+    val nudgeTicks: Int = 0,
+    /** Mesures de drift brut rejetées comme aberrantes depuis le dernier réancrage (V2.1). */
+    val rejectedOutliers: Int = 0,
+    /** Motif de la dernière discontinuité de timeline confirmée (V2.1), null si aucune. */
+    val lastDiscontinuityReason: String? = null,
 )
 
 /**
@@ -58,11 +64,33 @@ data class SyncDiagnostics(
  *    bougé (ou si le seek est passé par BUFFERING), ce qui empêche un état READY obsolète
  *    de valider prématurément un nouveau seek.
  *
+ * V2.1 (réduction des saccades audio, sans toucher à la synchro V2) :
+ *  - hystérésis de la zone de correction douce ([nudgeHysteresisMs]) : une fois entré en nudge,
+ *    on y reste jusqu'à |drift| < deadband - nudgeHysteresis -> plus d'oscillation autour de
+ *    la zone morte (chaque changement de PlaybackParameters re-vide le pipeline Sonic) ;
+ *  - aucune correction de vitesse sur une mesure isolée : [minNudgeConfirmTicks] ticks
+ *    consécutifs hors zone morte sont exigés avant un NudgeSpeed ;
+ *  - plage de correction limitée à ±[maxNudgeRatio] (3 %) : avec un intervalle min de 5 s entre
+ *    deux changements côté moteur, 3 % x 5 s = 150 ms de rattrapage par intervalle, ce qui
+ *    couvre la dérive max induite par la vitesse elle-même (3 % = 30 ms/s x 5 s = 150 ms) ;
+ *    au-delà, seule une dérive soutenue confirmée mène au HardSeek ;
+ *  - protection du filtre contre les mesures aberrantes : un saut de drift brut
+ *    |raw - lissé| > [outlierJumpMs] (ex. rawDrift=108493 ms sur un seul tick du log) n'est PAS
+ *    injecté dans l'EMA ; les vraies discontinuités de timeline ([noteTimelineDiscontinuity],
+ *    [reset] après un seek utilisateur) réamorcent proprement le filtre sur la mesure brute ;
+ *    un saut qui persiste [outlierAcceptAfterTicks] ticks est une dérive réelle -> réancrage ;
+ *  - HardSeek : en plus des [hardSeekConfirmTicks] ticks hors seuil sur le drift lissé, le drift
+ *    BRUT au tick de décision doit corroborer ([hardSeekRawCorroborationMs]) : une mesure isolée
+ *    ou un filtre contaminé ne peut pas déclencher de recalage dur.
+ *
  * Pure Kotlin sans dépendance Android afin d'être facilement testable unitairement.
  */
 class SyncPolicy(
-    /** Zone morte : sous ce |drift| lissé, vitesse nominale (aucune correction, donc pas de Sonic). */
-    val deadbandMs: Long = 80L,
+    /**
+     * Zone morte : sous ce |drift| lissé, vitesse nominale (aucune correction, donc pas de
+     * Sonic). 100 ms reste dans la bande ±100-150 ms de dérive acceptée par la V2.
+     */
+    val deadbandMs: Long = 100L,
     /**
      * Seuil de recalage dur sur le drift LISSÉ, confirmé [hardSeekConfirmTicks] ticks de suite.
      * En dessous, rattrapage par la vitesse seule : avec Sonic (pitch conservé) un changement
@@ -77,7 +105,14 @@ class SyncPolicy(
      */
     private val postCorrectionStabilizeMs: Long = 1_200L,
     private val nudgeRatio: Double = 0.005, // ±0,5 % minimum
-    private val maxNudgeRatio: Double = 0.05, // ±5 % max (pitch conservé par Sonic)
+    /**
+     * Plage de correction limitée (V2.1) : ±3 % max au lieu de ±5 % (pitch conservé par Sonic).
+     * Capacité de compensation vérifiée : à ±3 % pendant l'intervalle min de 5 s entre deux
+     * changements, on rattrape 150 ms par intervalle, soit exactement la dérive max que la
+     * vitesse peut induire (3 % = 30 ms/s x 5 s). Une dérive plus rapide n'est de toute façon
+     * pas corrigeable en vitesse : elle relève du HardSeek confirmé (500 ms x 3 ticks).
+     */
+    private val maxNudgeRatio: Double = 0.03, // ±3 % max (pitch conservé par Sonic)
     /** Horizon de rattrapage doux : ratio = |drift| / horizon (borné). */
     private val nudgeHorizonMs: Double = 8_000.0,
     /**
@@ -101,6 +136,32 @@ class SyncPolicy(
      * une dérive soutenue ET confirmée. 1.0 = pas de lissage (tests).
      */
     private val driftAlpha: Double = 0.3,
+    /**
+     * Hystérésis de la zone de correction douce (V2.1) : une fois en nudge, on y reste jusqu'à
+     * |drift| < deadbandMs - nudgeHysteresisMs -> aucune oscillation autour de la zone morte
+     * (le retour à la vitesse nominale côté moteur teste deadbandMs / 2, cohérent avec 50 ms).
+     */
+    private val nudgeHysteresisMs: Long = 50L,
+    /**
+     * Ticks consécutifs hors zone morte exigés avant toute correction de vitesse (V2.1) :
+     * une mesure isolée ne déclenche jamais de changement de PlaybackParameters.
+     */
+    private val minNudgeConfirmTicks: Int = 2,
+    /**
+     * Saut de drift brut considéré comme aberrant (V2.1 ; log : rawDrift=108493 ms sur un tick,
+     * puis drift lissé à 32497 ms) : |raw - lissé| > outlierJumpMs -> la mesure n'est PAS
+     * injectée dans l'EMA. Les vraies discontinuités (seek utilisateur via [reset], seek FLAC /
+     * transition via [noteTimelineDiscontinuity]) réamorcent le filtre ; un saut persistant
+     * [outlierAcceptAfterTicks] ticks consécutifs est une dérive réelle soutenue -> réancrage.
+     */
+    private val outlierJumpMs: Long = 2_000L,
+    private val outlierAcceptAfterTicks: Int = 10,
+    /**
+     * Corroboration du drift BRUT exigée au tick de décision d'un HardSeek (V2.1) : en plus des
+     * [hardSeekConfirmTicks] ticks hors seuil sur le drift lissé, il faut |rawDrift| >= cette
+     * valeur, pour qu'une mesure isolée contradictoire bloque le recalage dur.
+     */
+    private val hardSeekRawCorroborationMs: Long = hardSeekThresholdMs / 2,
 ) {
     private var anchorVideoMs: Long = 0L
     private var anchorWallMs: Long = 0L
@@ -110,6 +171,16 @@ class SyncPolicy(
     private var outOfBandTicks: Int = 0
     private var hardCooldownUntilWallMs: Long = 0L
     private var seekTracker: SeekTracker? = null
+    /** V2.1 : amorçage du filtre de drift — false après [reset]/[noteTimelineDiscontinuity] :
+     *  le prochain [evaluate] réamorce le lissé sur le drift brut (vérité confirmée). */
+    private var filterPrimed: Boolean = false
+    /** V2.1 : hystérésis de la zone de nudge + confirmation multi-ticks avant correction. */
+    private var nudgeZone: Boolean = false
+    private var softOutTicks: Int = 0
+    /** V2.1 : rejet des mesures de drift aberrantes (protection de l'EMA). */
+    private var consecutiveOutliers: Int = 0
+    private var rejectedOutliers: Int = 0
+    private var lastDiscontinuityReason: String? = null
 
     /**
      * Faux quand la vidéo est en pause ou bloquée (buffering DVD) : l'horloge interpolée ne doit
@@ -153,6 +224,25 @@ class SyncPolicy(
         outOfBandTicks = 0
         hardCooldownUntilWallMs = 0L
         seekTracker = null
+        // V2.1 : seek utilisateur / sortie de menu -> le prochain evaluate réamorce le filtre
+        // sur le drift brut (vrai changement de position, préservé tel quel).
+        filterPrimed = false
+        nudgeZone = false
+        softOutTicks = 0
+        consecutiveOutliers = 0
+        rejectedOutliers = 0
+        lastDiscontinuityReason = null
+    }
+
+    /**
+     * V2.1 : une discontinuité RÉELLE de la timeline FLAC a été observée (signalée par
+     * ExoPlayer `onPositionDiscontinuity` : seek, transition de période, repositionnement du
+     * renderer audio) : le prochain [evaluate] réamorce le filtre de drift sur la mesure brute
+     * au lieu de la rejeter comme outlier -> réancrage propre après une discontinuité confirmée.
+     */
+    fun noteTimelineDiscontinuity(reason: String) {
+        lastDiscontinuityReason = reason
+        filterPrimed = false
     }
 
     /**
@@ -233,6 +323,9 @@ class SyncPolicy(
         seekTracker = SeekTracker(targetMs, positionAtIssueMs)
         smoothedDriftMs = rawDriftMs
         outOfBandTicks = 0
+        softOutTicks = 0
+        consecutiveOutliers = 0
+        filterPrimed = true
     }
 
     /** Le seek suivi est passé par BUFFERING (données non bufferisées -> vraie latence SAF). */
@@ -264,6 +357,8 @@ class SyncPolicy(
     fun noteWaitIssued(durationMs: Long, rawDriftMs: Long, wallClockMs: Long) {
         smoothedDriftMs = rawDriftMs
         outOfBandTicks = 0
+        softOutTicks = 0
+        consecutiveOutliers = 0
         hardCooldownUntilWallMs = wallClockMs + durationMs + postCorrectionStabilizeMs
     }
 
@@ -275,6 +370,9 @@ class SyncPolicy(
         cooldownRemainingMs = (hardCooldownUntilWallMs - wallClockMs).coerceAtLeast(0L),
         seekTracked = seekTracker != null,
         seekWentThroughBuffering = seekWentThroughBuffering(),
+        nudgeTicks = softOutTicks,
+        rejectedOutliers = rejectedOutliers,
+        lastDiscontinuityReason = lastDiscontinuityReason,
     )
 
     /** EMA de la latence de seek mesurée, clampée dans [minMs, maxMs]. alpha = 0,5 -> moyenne 50/50. */
@@ -317,8 +415,36 @@ class SyncPolicy(
         val targetMs = computeTargetFlacMs(estVideoMs, episode, track, userOffsetAdjustmentMs)
         val rawDriftMs = targetMs - flacPositionMs // > 0 : FLAC en retard, < 0 : FLAC en avance
         lastRawDriftMs = rawDriftMs
-        // Lissage du drift avant décision : on ne réagit qu'à une dérive soutenue, pas aux pics.
-        smoothedDriftMs += (driftAlpha * (rawDriftMs - smoothedDriftMs)).roundToLong()
+
+        if (!filterPrimed) {
+            // Premier échantillon après amorçage (démarrage, [reset] sur seek utilisateur,
+            // [noteTimelineDiscontinuity]) : le drift brut courant est la vérité -> réamorçage
+            // propre du filtre, aucune mesure rejetée.
+            smoothedDriftMs = rawDriftMs
+            outOfBandTicks = 0
+            softOutTicks = 0
+            consecutiveOutliers = 0
+            filterPrimed = true
+        } else if (abs(rawDriftMs - smoothedDriftMs) > outlierJumpMs) {
+            // V2.1 — protection du PLL contre les valeurs aberrantes (log : rawDrift=108493 ms
+            // sur un tick, puis drift lissé à 32497 ms) : un saut brutal isolé n'est PAS injecté
+            // dans l'EMA, la décision se prend sur le drift lissé inchangé. Si le même saut
+            // persiste [outlierAcceptAfterTicks] ticks (2 s), c'est une dérive réelle soutenue
+            // (pas un pic) : on réancre alors le filtre sur la mesure.
+            consecutiveOutliers++
+            if (consecutiveOutliers >= outlierAcceptAfterTicks) {
+                // Saut soutenu (2 s) : dérive réelle, pas un pic -> réancrage du filtre.
+                smoothedDriftMs = rawDriftMs
+                outOfBandTicks = 0
+                consecutiveOutliers = 0
+            } else {
+                rejectedOutliers++
+            }
+        } else {
+            consecutiveOutliers = 0
+            // Lissage du drift avant décision : on ne réagit qu'à une dérive soutenue, pas aux pics.
+            smoothedDriftMs += (driftAlpha * (rawDriftMs - smoothedDriftMs)).roundToLong()
+        }
         val drift = smoothedDriftMs
         val nominalSpeed = track.rateFactor.toFloat()
 
@@ -330,9 +456,11 @@ class SyncPolicy(
         }
 
         if (abs(drift) >= hardSeekThresholdMs) {
-            // Hystérésis : un HardSeek exige plusieurs ticks consécutifs hors seuil, pas un pic.
+            // Hystérésis : un HardSeek exige plusieurs ticks consécutifs hors seuil, pas un pic,
+            // ET (V2.1) la corroboration du drift BRUT au tick de décision : le lissé seul ne
+            // suffit pas, une mesure isolée contradictoire bloque le recalage dur.
             outOfBandTicks++
-            if (outOfBandTicks >= hardSeekConfirmTicks) {
+            if (outOfBandTicks >= hardSeekConfirmTicks && abs(rawDriftMs) >= hardSeekRawCorroborationMs) {
                 val reason = if (drift > 0) "sustained-behind" else "sustained-ahead"
                 return SyncAction.HardSeek(targetMs, rawDriftMs, drift, outOfBandTicks, reason)
             }
@@ -346,9 +474,26 @@ class SyncPolicy(
      * Correction douce : vitesse nominale dans la zone morte, sinon nudge proportionnel
      * quantifié par pas de 0,5 % (chaque changement de PlaybackParameters vide le pipeline
      * Sonic d'ExoPlayer, on évite donc de changer de vitesse à chaque tick).
+     * V2.1 : hystérésis de zone ([nudgeHysteresisMs]) + confirmation multi-ticks
+     * ([minNudgeConfirmTicks]) — aucune correction de vitesse sur une mesure isolée.
      */
     private fun softAction(drift: Long, rawDriftMs: Long, nominalSpeed: Float): SyncAction {
-        if (abs(drift) < deadbandMs) return SyncAction.HoldNominal(nominalSpeed)
+        if (nudgeZone) {
+            // Hystérésis de sortie : on reste en correction douce jusqu'à rentrer sous
+            // deadband - nudgeHysteresis, sinon on oscillerait autour de la zone morte.
+            if (abs(drift) < deadbandMs - nudgeHysteresisMs) {
+                nudgeZone = false
+                softOutTicks = 0
+                return SyncAction.HoldNominal(nominalSpeed)
+            }
+        } else if (abs(drift) >= deadbandMs) {
+            softOutTicks++
+            if (softOutTicks < minNudgeConfirmTicks) return SyncAction.HoldNominal(nominalSpeed)
+            nudgeZone = true
+        } else {
+            softOutTicks = 0
+            return SyncAction.HoldNominal(nominalSpeed)
+        }
         val rawRatio = (abs(drift) / nudgeHorizonMs).coerceIn(nudgeRatio, maxNudgeRatio)
         val ratio = (Math.round(rawRatio / nudgeRatio) * nudgeRatio).coerceIn(nudgeRatio, maxNudgeRatio)
         return if (drift > 0) {
