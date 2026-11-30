@@ -17,6 +17,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlin.math.abs
 
 private const val TAG = "DbzDvd/FlacSync"
 private const val PLL_TICK_MS = 200L
@@ -26,8 +27,12 @@ private const val MIN_SEEK_LATENCY_MS = 0L
 private const val MAX_SEEK_LATENCY_MS = 3_000L
 /** Après un seek, avance max au-delà de laquelle on re-seek (sinon la PLL met trop longtemps à absorber). */
 private const val MAX_ALIGN_WAIT_MS = 3_000L
-/** Après un seek, retard au-delà duquel on re-seek au lieu de démarrer. */
-private const val HARD_RESEEK_BEHIND_MS = 250L
+/** Après un seek, retard au-delà duquel on re-seek au lieu de laisser la vitesse absorber. */
+private const val HARD_RESEEK_BEHIND_MS = 800L
+/** Anti-flush Sonic : délai min entre deux changements de vitesse (sauf dérive forte). */
+private const val MIN_SPEED_CHANGE_INTERVAL_MS = 800L
+/** Dérive à partir de laquelle on change de vitesse immédiatement malgré l'intervalle. */
+private const val URGENT_SPEED_DRIFT_MS = 400L
 /** Laisse l'AudioTrack démarrer avant la première décision PLL. */
 private const val POST_START_GRACE_MS = 300L
 
@@ -91,6 +96,7 @@ class FlacSyncEngine(context: Context) {
     /** Attente volontaire (FLAC en avance) : pas d'évaluation PLL avant cet instant. */
     private var holdUntilWallMs: Long = 0L
     private var hardSeekCount: Int = 0
+    private var lastSpeedChangeWallMs: Long = 0L
 
     private val pllLoop = object : Runnable {
         override fun run() {
@@ -199,6 +205,7 @@ class FlacSyncEngine(context: Context) {
 
     fun onMenuStateChanged(inDvdMenu: Boolean) {
         inMenu = inDvdMenu
+        syncPolicy.setVideoRunning(!inDvdMenu, SystemClock.elapsedRealtime())
         if (inMenu) {
             cancelHold()
             exoPlayer.pause()
@@ -212,6 +219,9 @@ class FlacSyncEngine(context: Context) {
     fun onVideoPlayStateChanged(playing: Boolean) {
         if (videoPlaying == playing) return
         videoPlaying = playing
+        // Fige l'horloge vidéo pendant une pause / un buffering DVD : l'interpolation
+        // wall-clock ne doit pas continuer à avancer pendant que la vidéo est arrêtée.
+        syncPolicy.setVideoRunning(playing, SystemClock.elapsedRealtime())
         if (!playing) {
             cancelHold()
             if (exoPlayer.isPlaying) exoPlayer.pause()
@@ -332,8 +342,15 @@ class FlacSyncEngine(context: Context) {
         when (action) {
             is SyncAction.HoldNominal, is SyncAction.NudgeSpeed -> {
                 appliedSpeed = if (action is SyncAction.NudgeSpeed) action.speed else (action as SyncAction.HoldNominal).speed
-                if (exoPlayer.playbackParameters.speed != appliedSpeed) {
+                // Anti-flush Sonic : n'appliquer une nouvelle vitesse que si elle diffère d'au
+                // moins un quantum (0,5 %), au plus toutes les 800 ms (sauf dérive > 400 ms) ;
+                // chaque changement de PlaybackParameters re-vide le pipeline Sonic -> micro-coupure.
+                if (
+                    abs(appliedSpeed - exoPlayer.playbackParameters.speed) >= 0.005f - 1e-6f &&
+                    (now - lastSpeedChangeWallMs >= MIN_SPEED_CHANGE_INTERVAL_MS || abs(driftMs) >= URGENT_SPEED_DRIFT_MS)
+                ) {
                     exoPlayer.playbackParameters = PlaybackParameters(appliedSpeed, 1.0f)
+                    lastSpeedChangeWallMs = now
                 }
                 if (!exoPlayer.isPlaying) exoPlayer.play()
             }

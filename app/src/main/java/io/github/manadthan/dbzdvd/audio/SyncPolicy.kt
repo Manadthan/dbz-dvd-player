@@ -12,10 +12,10 @@ sealed interface SyncAction {
     /** Dans la zone morte (< 45 ms) : vitesse nominale. */
     data class HoldNominal(val speed: Float) : SyncAction
 
-    /** Dérive légère (45..250 ms) : ajustement de vitesse proportionnel (0,5..3 %, pitch conservé), sans clic audio. */
+    /** Dérive légère (45..800 ms) : ajustement de vitesse proportionnel (0,5..5 %, pitch conservé), sans clic audio. */
     data class NudgeSpeed(val speed: Float, val driftMs: Long) : SyncAction
 
-    /** Écart important (>= 250 ms) : recalage dur (pause ou seek FLAC). */
+    /** Écart important soutenu (>= 800 ms sur le drift lissé) : recalage dur (pause ou seek FLAC). */
     data class HardSeek(val targetFlacMs: Long, val driftMs: Long) : SyncAction
 }
 
@@ -27,11 +27,16 @@ sealed interface SyncAction {
  */
 class SyncPolicy(
     private val deadbandMs: Long = 45L, // < seuil perceptible lip-sync : évite d'activer Sonic
-    private val hardSeekThresholdMs: Long = 250L,
+    /**
+     * Seek/wait seulement sur une dérive SOUTENUE >= 800 ms (décision sur le drift lissé, dont le
+     * bruit est < ±150 ms). En dessous, rattrapage par la vitesse seule : avec Sonic (pitch
+     * conservé) un changement de vitesse est inaudible, alors qu'un seek/wait coupe le son.
+     */
+    private val hardSeekThresholdMs: Long = 800L,
     private val nudgeRatio: Double = 0.005, // ±0,5 % minimum
-    private val maxNudgeRatio: Double = 0.03, // ±3 % max (pitch conservé par Sonic)
+    private val maxNudgeRatio: Double = 0.05, // ±5 % max (pitch conservé par Sonic)
     /** Horizon de rattrapage doux : ratio = |drift| / horizon (borné). */
-    private val nudgeHorizonMs: Double = 12_000.0,
+    private val nudgeHorizonMs: Double = 8_000.0,
     /**
      * Au-delà de cet écart, un TimeChanged est un vrai saut (chapitre, seek) -> réancrage.
      * En dessous, c'est du jitter / un événement livré en retard -> simple lissage, sinon
@@ -58,6 +63,12 @@ class SyncPolicy(
     private var anchorWallMs: Long = 0L
     private var anchored: Boolean = false
     private var smoothedDriftMs: Long = 0L
+    /**
+     * Faux quand la vidéo est en pause ou bloquée (buffering DVD) : l'horloge interpolée ne doit
+     * PAS avancer avec le wall-clock pendant un blocage, sinon la cible FLAC dérive de toute la
+     * durée du blocage -> faux drift positif -> seek dur inutile au réveil.
+     */
+    private var videoRunning: Boolean = true
 
     companion object {
         /**
@@ -100,8 +111,25 @@ class SyncPolicy(
         anchorWallMs = wallClockMs
     }
 
+    /**
+     * Fige/défige l'horloge vidéo. En pause/blocage : on capture l'estimation courante comme
+     * temps vidéo figé. Au réveil : on repart de ce point (anchorWallMs = now) ; le prochain
+     * TimeChanged ré-ancrera si besoin.
+     */
+    fun setVideoRunning(running: Boolean, wallClockMs: Long) {
+        if (running == videoRunning) return
+        if (running) {
+            videoRunning = true
+            anchorWallMs = wallClockMs
+        } else {
+            if (anchored) anchorVideoMs = estimateVideoMs(wallClockMs)
+            videoRunning = false
+        }
+    }
+
     fun estimateVideoMs(wallClockMs: Long): Long {
         if (!anchored) return 0L
+        if (!videoRunning) return anchorVideoMs
         return anchorVideoMs + (wallClockMs - anchorWallMs).coerceAtLeast(0L)
     }
 

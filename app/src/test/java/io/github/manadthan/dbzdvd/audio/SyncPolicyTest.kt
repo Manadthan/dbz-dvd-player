@@ -64,7 +64,8 @@ class SyncPolicyTest {
         )
         assertTrue(action is SyncAction.NudgeSpeed)
         val nudge = action as SyncAction.NudgeSpeed
-        assertEquals(1.005f, nudge.speed, 1e-5f)
+        // horizon 8 s : ratio = 60/8000 = 0,0075 -> quantifié à 1 % -> vitesse 1,01
+        assertEquals(1.01f, nudge.speed, 1e-5f)
         assertEquals(60L, nudge.driftMs)
     }
 
@@ -187,9 +188,9 @@ class SyncPolicyTest {
     fun singleNoiseSpikeIsSmoothedAndDoesNotHardSeek() {
         val policy = SyncPolicy() // driftAlpha = 0,3 par défaut
         policy.onVlcTimeChanged(vlcTimeMs = 10_000L, wallClockMs = 1_000L)
-        // target = 10_120 ; FLAC à 9_820 -> drift brut +300 ms (pic de bruit type jitter
-        // TimeChanged / à-coup ExoPlayer) : lissé à ~+90 ms -> NudgeSpeed, PAS de HardSeek.
-        val action = policy.evaluate(1_000L, 9_820L, singleTitleEp, frTrack)
+        // target = 10_120 ; FLAC à 9_120 -> drift brut +1000 ms (gros pic de bruit / blocage
+        // vidéo) : lissé à ~+300 ms < seuil 800 ms -> NudgeSpeed, PAS de HardSeek.
+        val action = policy.evaluate(1_000L, 9_120L, singleTitleEp, frTrack)
         assertTrue(action is SyncAction.NudgeSpeed)
     }
 
@@ -197,10 +198,25 @@ class SyncPolicyTest {
     fun sustainedDriftStillTriggersHardSeekAfterSmoothing() {
         val policy = SyncPolicy() // driftAlpha = 0,3 par défaut
         policy.onVlcTimeChanged(vlcTimeMs = 10_000L, wallClockMs = 1_000L)
-        // drift soutenu de +300 ms : l'EMA converge vers 300 -> HardSeek après quelques ticks.
+        // drift soutenu de +1000 ms : l'EMA converge vers 1000 >= 800 -> HardSeek après quelques ticks.
         var action: SyncAction = SyncAction.HoldNominal(1.0f)
-        repeat(12) { action = policy.evaluate(1_000L, 9_820L, singleTitleEp, frTrack) }
+        repeat(12) { action = policy.evaluate(1_000L, 9_120L, singleTitleEp, frTrack) }
         assertTrue(action is SyncAction.HardSeek)
+    }
+
+    @Test
+    fun videoClockFreezesWhileVideoPausedOrBuffering() {
+        val policy = SyncPolicy()
+        policy.onVlcTimeChanged(vlcTimeMs = 10_000L, wallClockMs = 1_000L)
+        // Pause/blocage à t=1_500 : l'horloge vidéo est figée à 10_500 ms.
+        policy.setVideoRunning(false, 1_500L)
+        assertEquals(10_500L, policy.estimateVideoMs(1_500L))
+        // Pendant le blocage, l'interpolation wall-clock ne doit PAS avancer.
+        assertEquals(10_500L, policy.estimateVideoMs(5_000L))
+        // Reprise à t=5_000 : on repart du point figé, pas du wall-clock écoulé.
+        policy.setVideoRunning(true, 5_000L)
+        assertEquals(10_500L, policy.estimateVideoMs(5_000L))
+        assertEquals(10_800L, policy.estimateVideoMs(5_300L))
     }
 
     @Test
