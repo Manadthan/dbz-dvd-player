@@ -16,6 +16,11 @@ on:
         description: "Branche ou tag de liblaser/LaserMediaPlayer"
         required: true
         default: "v0.2.0"
+  push:
+    # Déclenchement sans UI (workflow_dispatch restreint) : push du tag
+    #   git tag build-aar-<abi>-<ref> && git push origin build-aar-<abi>-<ref>
+    # ex. build-aar-arm64-v0.2.0
+    tags: [ "build-aar-*" ]
 
 permissions:
   contents: write
@@ -28,6 +33,18 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Resolve build inputs (dispatch inputs, or tag build-aar-<abi>-<ref>)
+        id: resolve
+        run: |
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            echo "abi=${{ inputs.abi }}" >> "$GITHUB_OUTPUT"
+            echo "ref=${{ inputs.laser_media_player_ref }}" >> "$GITHUB_OUTPUT"
+          else
+            TAG="${GITHUB_REF_NAME#build-aar-}"
+            echo "abi=${TAG%%-*}" >> "$GITHUB_OUTPUT"
+            echo "ref=${TAG#*-}" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Install build dependencies
         run: |
@@ -50,34 +67,34 @@ jobs:
 
       - name: Checkout LaserMediaPlayer (with vlc & libvlcjni submodules)
         run: |
-          git clone --depth 1 --branch "${{ inputs.laser_media_player_ref }}" \
+          git clone --depth 1 --branch "${{ steps.resolve.outputs.ref }}" \
             --recurse-submodules --shallow-submodules \
             https://github.com/liblaser/LaserMediaPlayer.git lmp
 
-      - name: Build libvlc-release.aar (${{ inputs.abi }})
+      - name: Build libvlc-release.aar (${{ steps.resolve.outputs.abi }})
         working-directory: lmp
         run: |
-          ./external/build-libvlc.sh -a "${{ inputs.abi }}"
+          ./external/build-libvlc.sh -a "${{ steps.resolve.outputs.abi }}"
           ls -lh app/libs/libvlc-release.aar
 
       - name: Upload libvlc-release.aar artifact
         uses: actions/upload-artifact@v4
         with:
-          name: libvlc-release-${{ inputs.abi }}-${{ inputs.laser_media_player_ref }}
+          name: libvlc-release-${{ steps.resolve.outputs.abi }}-${{ steps.resolve.outputs.ref }}
           path: lmp/app/libs/libvlc-release.aar
           retention-days: 30
 
-      - name: Publish AAR to libvlc-aar-${{ inputs.abi }} release (auto-consumed by Android CI)
+      - name: Publish AAR to libvlc-aar-<abi> release (auto-consumed by Android CI)
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          TAG="libvlc-aar-${{ inputs.abi }}"
+          TAG="libvlc-aar-${{ steps.resolve.outputs.abi }}"
           AAR="lmp/app/libs/libvlc-release.aar"
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" "$AAR" --clobber
           else
             gh release create "$TAG" "$AAR" \
-              --title "Prebuilt libVLC 4 + liblaser AAR (${{ inputs.abi }})" \
-              --notes "Build natif libVLC 4 + liblaser (${{ inputs.laser_media_player_ref }}, ABI ${{ inputs.abi }}), consommé automatiquement par le workflow Android CI pour produire des APK avec support lecteur DVD USB." \
+              --title "Prebuilt libVLC 4 + liblaser AAR (${{ steps.resolve.outputs.abi }})" \
+              --notes "Build natif libVLC 4 + liblaser (${{ steps.resolve.outputs.ref }}, ABI ${{ steps.resolve.outputs.abi }}), consommé automatiquement par le workflow Android CI pour produire des APK avec support lecteur DVD USB." \
               --prerelease
           fi
