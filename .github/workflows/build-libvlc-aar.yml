@@ -15,7 +15,7 @@ on:
       laser_media_player_ref:
         description: "Branche ou tag de liblaser/LaserMediaPlayer"
         required: true
-        default: "v0.2.0"
+        default: "master"
   push:
     # Déclenchement sans UI (workflow_dispatch restreint) : push du tag
     #   git tag build-aar-<abi>-<ref> && git push origin build-aar-<abi>-<ref>
