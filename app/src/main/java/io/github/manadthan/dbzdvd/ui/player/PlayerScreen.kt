@@ -16,6 +16,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -85,7 +86,7 @@ fun PlayerScreen(
                         onSurfaceReady = { surface ->
                             controller.attachGlSurface(glView, surface)
                         },
-                        onSurfaceDestroyed = { controller.detachOutputs() },
+                        onSurfaceDestroyed = { controller.onGlSurfaceDestroyed(glView) },
                     )
                     glView
                 },
@@ -136,6 +137,10 @@ fun PlayerScreen(
                 }
 
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text("Shader GL", color = Color.White, style = MaterialTheme.typography.labelSmall)
+                        Switch(checked = ui.useGlShader, onCheckedChange = { controller.setGlShaderEnabled(it) })
+                    }
                     if (!ui.inMenu && ui.selectedAudioId != "dvd_original") {
                         val drift = ui.syncTelemetry.driftMs
                         val driftColor = when {
