@@ -60,10 +60,24 @@ jobs:
           distribution: temurin
           java-version: "17"
 
-      - name: Install Android NDK r28
+      - name: Locate Android SDK & install NDK r28
         run: |
-          sdkmanager "ndk;28.0.13004108"
-          echo "ANDROID_NDK=$ANDROID_HOME/ndk/28.0.13004108" >> $GITHUB_ENV
+          for d in "${ANDROID_HOME:-}" "${ANDROID_SDK_ROOT:-}" /usr/local/lib/android/sdk /opt/android-sdk "$HOME/Android/Sdk"; do
+            if [[ -n "$d" && -d "$d" ]]; then ANDROID_HOME="$d"; break; fi
+          done
+          echo "ANDROID_HOME=$ANDROID_HOME" >> "$GITHUB_ENV"
+          export ANDROID_HOME
+          CT="$ANDROID_HOME/cmdline-tools/latest/bin"
+          if [[ ! -x "$CT/sdkmanager" ]]; then
+            mkdir -p "$ANDROID_HOME/cmdline-tools"
+            curl -fsSL -o /tmp/cmdtools.zip https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip
+            unzip -q /tmp/cmdtools.zip -d "$ANDROID_HOME/cmdline-tools"
+            mv "$ANDROID_HOME/cmdline-tools/cmdline-tools" "$ANDROID_HOME/cmdline-tools/latest"
+          fi
+          yes | "$CT/sdkmanager" --licenses > /dev/null
+          "$CT/sdkmanager" "ndk;28.0.13004108"
+          echo "ANDROID_NDK=$ANDROID_HOME/ndk/28.0.13004108" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/28.0.13004108" >> "$GITHUB_ENV"
 
       - name: Checkout LaserMediaPlayer (with vlc & libvlcjni submodules)
         run: |
