@@ -45,10 +45,19 @@ class SyncPolicy(
      * estimée saute de plusieurs centaines de ms et la PLL déclenche un recalage dur.
      */
     private val maxSmoothDeltaMs: Long = 100L,
+    /**
+     * EMA appliquée au drift à chaque tick (200 ms) AVANT toute décision de zone. Le drift brut
+     * est bruité (±100-300 ms à la seconde : jitter des TimeChanged livrés en rafale, à-coups de
+     * currentPosition ExoPlayer, vidage Sonic à chaque changement de vitesse) : décider sur le
+     * drift brut avec un seuil dur à 250 ms provoquait un seek/wait toutes les 1-2 s (coupures).
+     * On ne recalage que sur une dérive soutenue. 1.0 = pas de lissage (tests).
+     */
+    private val driftAlpha: Double = 0.3,
 ) {
     private var anchorVideoMs: Long = 0L
     private var anchorWallMs: Long = 0L
     private var anchored: Boolean = false
+    private var smoothedDriftMs: Long = 0L
 
     companion object {
         /**
@@ -64,6 +73,7 @@ class SyncPolicy(
         anchored = false
         anchorVideoMs = 0L
         anchorWallMs = 0L
+        smoothedDriftMs = 0L
     }
 
     /**
@@ -140,16 +150,19 @@ class SyncPolicy(
         val estVideoMs = estimateVideoMs(wallClockMs)
         val targetMs = computeTargetFlacMs(estVideoMs, episode, track, userOffsetAdjustmentMs)
         val driftMs = targetMs - flacPositionMs // > 0 : FLAC en retard, < 0 : FLAC en avance
+        // Lissage du drift avant décision : on ne réagit qu'à une dérive soutenue, pas aux pics.
+        smoothedDriftMs += (driftAlpha * (driftMs - smoothedDriftMs)).roundToLong()
+        val drift = smoothedDriftMs
         val nominalSpeed = track.rateFactor.toFloat()
         // Quantifié par pas de 0,5 % : chaque changement de PlaybackParameters re-vide le
         // pipeline Sonic d'ExoPlayer, on évite donc de changer de vitesse à chaque tick.
-        val rawRatio = (abs(driftMs) / nudgeHorizonMs).coerceIn(nudgeRatio, maxNudgeRatio)
+        val rawRatio = (abs(drift) / nudgeHorizonMs).coerceIn(nudgeRatio, maxNudgeRatio)
         val ratio = (Math.round(rawRatio / nudgeRatio) * nudgeRatio).coerceIn(nudgeRatio, maxNudgeRatio)
 
         return when {
-            abs(driftMs) < deadbandMs -> SyncAction.HoldNominal(nominalSpeed)
-            abs(driftMs) >= hardSeekThresholdMs -> SyncAction.HardSeek(targetMs, driftMs)
-            driftMs > 0 -> SyncAction.NudgeSpeed(
+            abs(drift) < deadbandMs -> SyncAction.HoldNominal(nominalSpeed)
+            abs(drift) >= hardSeekThresholdMs -> SyncAction.HardSeek(targetMs, driftMs) // ampleur réelle
+            drift > 0 -> SyncAction.NudgeSpeed(
                 speed = (track.rateFactor * (1.0 + ratio)).toFloat(),
                 driftMs = driftMs,
             )

@@ -36,7 +36,7 @@ class SyncPolicyTest {
 
     @Test
     fun deadbandHoldsNominalSpeed() {
-        val policy = SyncPolicy()
+        val policy = SyncPolicy(driftAlpha = 1.0) // sans lissage pour ce test de valeur exacte
         policy.onVlcTimeChanged(vlcTimeMs = 10_000L, wallClockMs = 1_000L)
 
         // Est video à t=1_100 -> 10_100 ms ; target FLAC = 10_100 + 120 = 10_220 ms
@@ -52,7 +52,7 @@ class SyncPolicyTest {
 
     @Test
     fun moderateLagNudgesSpeedUpWithoutHardSeek() {
-        val policy = SyncPolicy()
+        val policy = SyncPolicy(driftAlpha = 1.0)
         policy.onVlcTimeChanged(vlcTimeMs = 10_000L, wallClockMs = 1_000L)
 
         // Target FLAC = 10_120 ms ; FLAC est à 10_060 ms -> drift = +60 ms
@@ -70,7 +70,7 @@ class SyncPolicyTest {
 
     @Test
     fun largeDriftTriggersHardSeek() {
-        val policy = SyncPolicy()
+        val policy = SyncPolicy(driftAlpha = 1.0)
         policy.onVlcTimeChanged(vlcTimeMs = 50_000L, wallClockMs = 2_000L)
 
         val action = policy.evaluate(
@@ -184,8 +184,28 @@ class SyncPolicyTest {
     }
 
     @Test
+    fun singleNoiseSpikeIsSmoothedAndDoesNotHardSeek() {
+        val policy = SyncPolicy() // driftAlpha = 0,3 par défaut
+        policy.onVlcTimeChanged(vlcTimeMs = 10_000L, wallClockMs = 1_000L)
+        // target = 10_120 ; FLAC à 9_820 -> drift brut +300 ms (pic de bruit type jitter
+        // TimeChanged / à-coup ExoPlayer) : lissé à ~+90 ms -> NudgeSpeed, PAS de HardSeek.
+        val action = policy.evaluate(1_000L, 9_820L, singleTitleEp, frTrack)
+        assertTrue(action is SyncAction.NudgeSpeed)
+    }
+
+    @Test
+    fun sustainedDriftStillTriggersHardSeekAfterSmoothing() {
+        val policy = SyncPolicy() // driftAlpha = 0,3 par défaut
+        policy.onVlcTimeChanged(vlcTimeMs = 10_000L, wallClockMs = 1_000L)
+        // drift soutenu de +300 ms : l'EMA converge vers 300 -> HardSeek après quelques ticks.
+        var action: SyncAction = SyncAction.HoldNominal(1.0f)
+        repeat(12) { action = policy.evaluate(1_000L, 9_820L, singleTitleEp, frTrack) }
+        assertTrue(action is SyncAction.HardSeek)
+    }
+
+    @Test
     fun driftUnderHardThresholdIsCaughtUpBySpeedNotCut() {
-        val policy = SyncPolicy()
+        val policy = SyncPolicy(driftAlpha = 1.0)
         policy.onVlcTimeChanged(vlcTimeMs = 10_000L, wallClockMs = 1_000L)
         // Target = 10_120 ; FLAC à 9_920 -> drift = +200 ms : plus de coupure, vitesse accrue.
         val action = policy.evaluate(1_000L, 9_920L, singleTitleEp, frTrack)
