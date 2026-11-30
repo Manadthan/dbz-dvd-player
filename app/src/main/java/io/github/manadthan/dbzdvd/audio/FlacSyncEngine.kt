@@ -30,12 +30,25 @@ private const val MAX_SEEK_LATENCY_MS = 3_000L
 private const val MAX_ALIGN_WAIT_MS = 3_000L
 /** Après un seek, retard au-delà duquel on re-seek au lieu de laisser la vitesse absorber. */
 private const val HARD_RESEEK_BEHIND_MS = 800L
-/** Anti-flush Sonic : délai min entre deux changements de vitesse (hors urgence / retour nominal). */
-private const val MIN_SPEED_CHANGE_INTERVAL_MS = 2_000L
-/** Drift à partir duquel un changement de vitesse est immédiat malgré l'intervalle. */
-private const val URGENT_SPEED_DRIFT_MS = 600L
+/** Anti-flush Sonic : délai min entre deux changements de vitesse (hors retour nominal). */
+private const val MIN_SPEED_CHANGE_INTERVAL_MS = 3_000L
+/**
+ * Drift à partir duquel un changement de vitesse est immédiat malgré l'intervalle.
+ * Volontairement AU-DESSUS du seuil de HardSeek : une voie urgente provoquait un re-vidage
+ * Sonic juste avant le recalage dur (log v0.3.0 : urgent 1,025->1,050 puis gap de lecture
+ * ~600 ms puis hardseek -> saccade). Au-delà de 1,5 s, le hardseek arrive de toute façon.
+ */
+private const val URGENT_SPEED_DRIFT_MS = 1_500L
+/** Intervalle min entre deux retours à la vitesse nominale (hystérésis anti-oscillation). */
+private const val SETTLE_MIN_INTERVAL_MS = 1_500L
 /** Quantum de vitesse : en dessous, aucun changement (chaque set PlaybackParameters re-vide Sonic). */
 private const val SPEED_CHANGE_QUANTUM = 0.005f
+/**
+ * Seuil de latence "réelle" : un seek passé par BUFFERING mais atterri en < 150 ms est un seek
+ * dans la zone déjà bufferisée (données prêtes, simple repositionnement) — il ne doit PAS
+ * tirer l'EMA de latence vers le bas, sinon le prochain vrai seek SAF serait sous-compensé.
+ */
+private const val SEEK_REAL_LATENCY_MIN_MS = 150L
 /** EMA de la latence de seek, appliquée UNIQUEMENT aux seeks passés par BUFFERING -> READY. */
 private const val SEEK_LATENCY_ALPHA = 0.35
 /** Laisse l'AudioTrack démarrer avant la première décision PLL. */
@@ -74,9 +87,10 @@ data class FlacSyncTelemetry(
  * dérive acceptables, jamais de coupure) :
  *  - décisions sur drift lissé + confirmation multi-ticks + cooldown post-correction (dans
  *    [SyncPolicy]) : plus de boucle « seek -> correction -> seek » ;
- *  - vitesse : quantum 0,5 %, changement toutes les 2 s minimum (sauf drift >= 600 ms ou
- *    retour à la vitesse nominale quand le drift est rentré dans la moitié de la zone morte)
- *    -> le pipeline Sonic n'est quasiment plus re-vidé ;
+ *  - vitesse : quantum 0,5 %, changement toutes les 3 s minimum, retour à la vitesse nominale
+ *    uniquement sur drift lissé rentré (moitié de zone morte) et après 1,5 s min, aucune voie
+ *    urgente sous 1,5 s de drift (un changement urgent re-vidait Sonic et provoquait le gap
+ *    suivi du hardseek) -> le pipeline Sonic n'est quasiment plus re-vidé ;
  *  - compensation de latence buffer-aware : un seek dans la zone déjà bufferisée est
  *    instantané (compensation 0), un seek hors buffer est compensé de la latence estimée ;
  *    seuls les seeks BUFFERING -> READY mettent à jour l'estimation (EMA), donc elle ne
@@ -329,9 +343,14 @@ class FlacSyncEngine(context: Context) {
         if (abs(desired - current) < SPEED_CHANGE_QUANTUM - 1e-6f) return false
         val holdElapsed = now - lastSpeedChangeWallMs >= MIN_SPEED_CHANGE_INTERVAL_MS
         val urgent = abs(rawDriftMs) >= URGENT_SPEED_DRIFT_MS
-        // Hystérésis autour de la vitesse nominale : on n'y revient que si le drift est bien
-        // rentré (moitié de zone morte), pour éviter d'osciller de part et d'autre de 1.0.
-        val settleToNominal = abs(desired - nominal) < 1e-6f && abs(rawDriftMs) <= syncPolicy.deadbandMs / 2
+        // Hystérésis autour de la vitesse nominale : on n'y revient que si le drift LISSÉ est
+        // bien rentré (moitié de zone morte) et après un intervalle min — décider sur le drift
+        // brut (jitter ±150-500 ms) provoquait un retour au nominal toutes les ~1,5 s, soit un
+        // re-vidage Sonic à chaque fois.
+        val smooth = syncPolicy.diagnostics(now).smoothedDriftMs
+        val settleToNominal = abs(desired - nominal) < 1e-6f &&
+            abs(smooth) <= syncPolicy.deadbandMs / 2 &&
+            now - lastSpeedChangeWallMs >= SETTLE_MIN_INTERVAL_MS
         if (!holdElapsed && !urgent && !settleToNominal) return false
         val why = when {
             urgent -> "urgent"
@@ -340,7 +359,7 @@ class FlacSyncEngine(context: Context) {
         }
         exoPlayer.playbackParameters = PlaybackParameters(desired, 1.0f)
         lastSpeedChangeWallMs = now
-        diag("EVENT speed ${"%.3f".format(current)} -> ${"%.3f".format(desired)} rawDrift=${rawDriftMs}ms smooth=${syncPolicy.diagnostics(now).smoothedDriftMs}ms reason=$why")
+        diag("EVENT speed ${"%.3f".format(current)} -> ${"%.3f".format(desired)} rawDrift=${rawDriftMs}ms smooth=${smooth}ms reason=$why")
         return true
     }
 
@@ -374,12 +393,11 @@ class FlacSyncEngine(context: Context) {
             // Cooldown post-seek : aucune correction dure pendant la stabilisation.
             syncPolicy.onSeekLanded(now)
             syncPolicy.clearSeekTracking()
-            if (landed && wentBuffering) {
-                // Seek réellement bufferisé (BUFFERING -> READY) : measured = vraie latence
-                // SAF+FLAC, seule mesure retenue pour l'EMA. Un seek instantané (données déjà en
-                // buffer, état resté READY) ne met PAS l'estimation à jour : sinon elle tendrait
-                // vers 0 (log: 245 -> 7-10 ms) et le prochain seek bufferisé serait sous-compensé
-                // -> seeks successifs en chaîne.
+            if (landed && wentBuffering && measured >= SEEK_REAL_LATENCY_MIN_MS) {
+                // Seek réellement lent (BUFFERING long -> vrai délai SAF+FLAC) : seule cette
+                // mesure alimente l'EMA. Un seek passé par BUFFERING mais atterri en < 150 ms
+                // est un repositionnement dans la zone bufferisée : il ne doit pas faire
+                // s'effondrer l'estimation (sinon sous-compensation des vrais seeks SAF).
                 seekLatencyEstMs = syncPolicy.updateSeekLatencyEstimate(
                     seekLatencyEstMs, measured, MIN_SEEK_LATENCY_MS, MAX_SEEK_LATENCY_MS, SEEK_LATENCY_ALPHA,
                 )
