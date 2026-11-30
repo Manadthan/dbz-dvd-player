@@ -135,9 +135,19 @@ class SyncPolicyTest {
         policy.onVlcTimeChanged(vlcTimeMs = 10_000L, wallClockMs = 1_000L)
         // Événement livré 400 ms en retard (thread principal occupé) : la vidéo semble à
         // 10_250 alors que l'horloge prédit 10_650. Avant : réancrage brutal (-400 ms) ->
-        // recalage dur audible. Maintenant : lissage (35 % du delta seulement).
+        // recalage dur audible. Maintenant : lissage, delta clampé à -100 ms -> -35 ms.
         policy.onVlcTimeChanged(vlcTimeMs = 10_250L, wallClockMs = 1_650L)
-        assertEquals(10_650L - 140L, policy.estimateVideoMs(1_650L))
+        assertEquals(10_650L - 35L, policy.estimateVideoMs(1_650L))
+    }
+
+    @Test
+    fun largeSubReanchorJumpMovesAnchorByAtMost35MsPerEvent() {
+        val policy = SyncPolicy()
+        policy.onVlcTimeChanged(vlcTimeMs = 10_000L, wallClockMs = 1_000L)
+        // delta = +500 ms (< seuil de réancrage 1000 ms) : clampé à +100 ms -> ancre +35 ms
+        // seulement, l'horloge vidéo ne saute pas et la PLL ne re-seek pas.
+        policy.onVlcTimeChanged(vlcTimeMs = 10_750L, wallClockMs = 1_250L)
+        assertEquals(10_250L + 35L, policy.estimateVideoMs(1_250L))
     }
 
     @Test

@@ -23,7 +23,7 @@ private const val PLL_TICK_MS = 200L
 private const val INITIAL_SEEK_LATENCY_MS = 400L
 private const val MIN_SEEK_LATENCY_MS = 250L
 private const val MAX_SEEK_LATENCY_MS = 3_000L
-/** Après un seek (FLAC en pause), avance max absorbée par une attente silencieuse. */
+/** Après un seek, avance max absorbée par une attente silencieuse (pause). */
 private const val MAX_ALIGN_WAIT_MS = 3_000L
 /** Après un seek, retard au-delà duquel on re-seek au lieu de démarrer. */
 private const val HARD_RESEEK_BEHIND_MS = 250L
@@ -51,8 +51,11 @@ data class FlacSyncTelemetry(
  * (Français VF ou Japonais Broadcast TV) en asservissement PLL sur l'horloge vidéo libVLC.
  *
  * Règle d'or : seule la boucle PLL ([tickPll]) décide des seeks/pauses/vitesses. Les seeks
- * se font FLAC en pause, compensés de la latence mesurée, puis une courte pause absorbe
- * le reliquat -> plus de boucle « seek -> BUFFERING -> READY -> seek ».
+ * se font EN LECTURE : ExoPlayer passe alors BUFFERING -> READY quand les données SAF sont
+ * prêtes, ce qui rend la latence réellement mesurable (en pause, l'état resterait READY et
+ * la position sauterait aussitôt à la cible, rendant la latence non mesurable). Le seek est
+ * compensé de la latence mesurée, puis une courte pause absorbe le reliquat -> plus de
+ * boucle « seek -> BUFFERING -> READY -> seek ».
  *
  * Toutes les méthodes doivent être appelées sur le thread principal (Main Looper),
  * qui est aussi le thread de livraison des événements libVLC et ExoPlayer.
@@ -245,8 +248,10 @@ class FlacSyncEngine(context: Context) {
         }
     }
 
-    private fun seekPaused(targetMs: Long) {
-        exoPlayer.pause()
+    private fun seekPlaying(targetMs: Long) {
+        // PAS de pause() avant le seek : en pause, ExoPlayer reste READY et la position saute
+        // « optimistiquement » à la cible -> la « latence » mesurée ne serait que le délai du
+        // tick (<= 200 ms, clampé à 250 ms). En lecture, le seek passe BUFFERING -> READY.
         pendingSeekWallMs = SystemClock.elapsedRealtime()
         pendingSeekTargetMs = targetMs
         hardSeekCount++
@@ -268,14 +273,13 @@ class FlacSyncEngine(context: Context) {
         val ep = currentEpisode ?: return
         val tr = currentTrack ?: return
 
-        // Seek/chargement terminé (READY, FLAC toujours en pause donc déjà silencieux) :
+        // Seek/chargement terminé (READY = données prêtes, position réelle) :
         // on aligne AVANT de démarrer, en une seule fois. Avant, le FLAC repartait
         // immédiatement en avance puis la PLL le remettait en pause -> double coupure.
         pendingSeekWallMs?.let { issued ->
             // On ne consomme le seek que quand la position FLAC a réellement atteint la cible
-            // (ou en timeout) : sinon la « latence mesurée » ne serait que le délai du tick
-            // (<= 200 ms, clampé à 250 ms) alors qu'un vrai seek SAF+FLAC fait 400-1000 ms ->
-            // seeks compensés trop courts, FLAC atterri en retard, re-seek toutes les 1-2 s.
+            // (ou en timeout). Le seek étant fait en lecture, au READY (post-BUFFERING) la
+            // position est réelle et measured = vraie latence SAF+FLAC (400-1000 ms).
             val landed = syncPolicy.hasSeekLanded(pendingSeekTargetMs, exoPlayer.currentPosition)
             if (!landed && now - issued < MAX_SEEK_LATENCY_MS) return
             pendingSeekWallMs = null
@@ -300,7 +304,7 @@ class FlacSyncEngine(context: Context) {
                     exoPlayer.play()
                     holdUntilWallMs = now + POST_START_GRACE_MS
                 }
-                else -> seekPaused(target + seekLatencyEstMs + 150L)
+                else -> seekPlaying(target + seekLatencyEstMs + 150L)
             }
             return
         }
@@ -339,7 +343,7 @@ class FlacSyncEngine(context: Context) {
                     }
                     is HardCorrection.Seek -> {
                         diag("EVENT seek drift=${driftMs}ms -> seekTo(${c.seekToMs}ms) lat=${seekLatencyEstMs}ms")
-                        seekPaused(c.seekToMs)
+                        seekPlaying(c.seekToMs)
                     }
                 }
             }

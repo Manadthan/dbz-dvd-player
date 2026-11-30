@@ -38,6 +38,13 @@ class SyncPolicy(
      * un seul événement en retard faisait reculer l'horloge et déclenchait un recalage dur.
      */
     private val reanchorThresholdMs: Long = 1_000L,
+    /**
+     * Clamp du delta appliqué à chaque événement de lissage : un TimeChanged livré en retard
+     * ou en rafale (thread principal occupé par un seek SAF de 400-1000 ms) ne doit pas
+     * déplacer l'ancre de plus de ±35 ms (0,35 x 100 ms) par événement, sinon l'horloge vidéo
+     * estimée saute de plusieurs centaines de ms et la PLL déclenche un recalage dur.
+     */
+    private val maxSmoothDeltaMs: Long = 100L,
 ) {
     private var anchorVideoMs: Long = 0L
     private var anchorWallMs: Long = 0L
@@ -75,8 +82,10 @@ class SyncPolicy(
             // Saut brutal (seek, changement de chapitre) : réancrage immédiat.
             anchorVideoMs = vlcTimeMs
         } else {
-            // Filtre passe-bas (EMA 35 %) pour lisser le jitter des callbacks libVLC.
-            anchorVideoMs = predicted + (delta * 0.35).roundToLong()
+            // Filtre passe-bas (EMA 35 %) pour lisser le jitter des callbacks libVLC,
+            // delta clampé à ±maxSmoothDeltaMs pour absorber les événements tardifs/rafale.
+            val clampedDelta = delta.coerceIn(-maxSmoothDeltaMs, maxSmoothDeltaMs)
+            anchorVideoMs = predicted + (clampedDelta * 0.35).roundToLong()
         }
         anchorWallMs = wallClockMs
     }
