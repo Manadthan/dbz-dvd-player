@@ -85,6 +85,19 @@ jobs:
             --recurse-submodules --shallow-submodules \
             https://github.com/liblaser/LaserMediaPlayer.git lmp
 
+      - name: Override liblaser contrib with fork master (vlc laser-media-player needs laser_scsi_cdb_once, absent from the v0.3.2 release tarball)
+        env:
+          LASER_REPO: ${{ vars.LASER_REPO || 'Manadthan/liblaser' }}
+        run: |
+          VLC=lmp/external/vlc
+          git clone --depth 1 "https://github.com/${LASER_REPO}.git" /tmp/liblaser-src
+          mkdir -p "$VLC/contrib/tarballs"
+          tar -cjf "$VLC/contrib/tarballs/liblaser-0.3.2.tar.bz2" \
+            -C /tmp/liblaser-src --exclude=.git --transform 's,^\.,liblaser-0.3.2,' .
+          sha512sum "$VLC/contrib/tarballs/liblaser-0.3.2.tar.bz2" \
+            | awk '{print $1"  liblaser-0.3.2.tar.bz2"}' > "$VLC/contrib/src/laser/SHA512SUMS"
+          ls -lh "$VLC/contrib/tarballs/liblaser-0.3.2.tar.bz2"
+
       - name: Build libvlc-release.aar (${{ steps.resolve.outputs.abi }})
         working-directory: lmp
         run: |
