@@ -12,6 +12,7 @@ import androidx.media3.common.PlaybackException
 import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.analytics.AnalyticsListener
 import io.github.manadthan.dbzdvd.catalog.EpisodeMapping
 import io.github.manadthan.dbzdvd.catalog.ExternalAudioTrack
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -30,17 +31,30 @@ private const val MAX_SEEK_LATENCY_MS = 3_000L
 private const val MAX_ALIGN_WAIT_MS = 3_000L
 /** Après un seek, retard au-delà duquel on re-seek au lieu de laisser la vitesse absorber. */
 private const val HARD_RESEEK_BEHIND_MS = 800L
-/** Anti-flush Sonic : délai min entre deux changements de vitesse (hors retour nominal). */
-private const val MIN_SPEED_CHANGE_INTERVAL_MS = 3_000L
 /**
- * Drift à partir duquel un changement de vitesse est immédiat malgré l'intervalle.
- * Volontairement AU-DESSUS du seuil de HardSeek : une voie urgente provoquait un re-vidage
- * Sonic juste avant le recalage dur (log v0.3.0 : urgent 1,025->1,050 puis gap de lecture
- * ~600 ms puis hardseek -> saccade). Au-delà de 1,5 s, le hardseek arrive de toute façon.
+ * Anti-flush Sonic (V2.1) : délai min entre deux changements de vitesse (hors retour nominal).
+ * 5 s au lieu de 3 s (log V2 : 143 changements en ~7 min, soit un toutes les ~3 s) — chaque
+ * set PlaybackParameters re-vide le pipeline Sonic. Capacité de compensation vérifiée :
+ * la correction est plafonnée à ±3 % (SyncPolicy.maxNudgeRatio), donc 3 % x 5 s = 150 ms de
+ * rattrapage par intervalle, ce qui couvre la dérive max que la vitesse peut induire
+ * (3 % = 30 ms/s x 5 s = 150 ms) ; au-delà, la dérive est réelle et passe par le HardSeek
+ * confirmé (500 ms x 3 ticks), pas par la vitesse.
  */
-private const val URGENT_SPEED_DRIFT_MS = 1_500L
-/** Intervalle min entre deux retours à la vitesse nominale (hystérésis anti-oscillation). */
-private const val SETTLE_MIN_INTERVAL_MS = 1_500L
+private const val MIN_SPEED_CHANGE_INTERVAL_MS = 5_000L
+/**
+ * Intervalle min entre deux retours à la vitesse nominale (hystérésis anti-oscillation autour
+ * de 1.000, V2.1 : 3 s aligné sur l'intervalle min général ; le retour n'a lieu que si le drift
+ * LISSÉ est rentré dans la moitié de la zone morte).
+ */
+private const val SETTLE_MIN_INTERVAL_MS = 3_000L
+/**
+ * V2.1 — détection des blocages audio (instrumentation seule, aucun HardSeek automatique) :
+ * un tick est classé STALLED si le lecteur est READY + PLAYING, que >= STALL_WALL_MIN_MS se
+ * sont écoulées et que currentPosition a progressé de moins du quart du temps écoulé.
+ */
+private const val STALL_WALL_MIN_MS = 150L
+/** Un underrun récent (<= cette durée) classe le tick UNDERRUN. */
+private const val UNDERRUN_RECENT_MS = 1_000L
 /** Quantum de vitesse : en dessous, aucun changement (chaque set PlaybackParameters re-vide Sonic). */
 private const val SPEED_CHANGE_QUANTUM = 0.005f
 /**
@@ -98,6 +112,24 @@ data class FlacSyncTelemetry(
  *  - sync.log enrichi : drift brut/lissé, ticks hors seuil, motif du HardSeek, état
  *    ExoPlayer, BUFFERING/READY, changements de vitesse avec raison, durée de seek mesurée.
  *
+ * V2.1 (réduction des saccades restantes, synchro V2 préservée) :
+ *  - vitesse : intervalle min 5 s entre deux changements (capacité de compensation vérifiée :
+ *    ±3 % x 5 s = 150 ms >= dérive max induite par la vitesse 30 ms/s x 5 s), retour au nominal
+ *    après 3 s min, AUCUNE voie urgente sur le drift brut (une mesure isolée ne change plus
+ *    jamais la vitesse — les grosses dérives passent par le HardSeek confirmé) ; côté
+ *    [SyncPolicy] : hystérésis de zone 50 ms, confirmation 2 ticks hors zone morte, plage de
+ *    correction limitée à ±3 % ;
+ *  - protection du PLL contre les mesures aberrantes (log ligne 150 : rawDrift=108493 ms ->
+ *    lissé 32497 ms) : un saut de drift brut > 2 s vs le lissé n'est pas injecté dans l'EMA ;
+ *    seules les vraies discontinuités (seek utilisateur, onPositionDiscontinuity ExoPlayer)
+ *    réamorcent le filtre ; un saut persistant 10 ticks (2 s) est traité comme réel ;
+ *  - HardSeek : le drift brut doit corroborer le lissé au tick de décision (>= 250 ms) ;
+ *  - instrumentation des blocages audio (SANS déclencher de HardSeek automatique) :
+ *    delta de currentPosition / delta wall entre deux ticks, classification du tick
+ *    (NORMAL/HELD/BUFFERING/UNDERRUN/STALLED), AnalyticsListener.onAudioUnderrun,
+ *    transitions BUFFERING/READY, onPositionDiscontinuity -> sync.log (EVENT stall/underrun/
+ *    state/discontinuity, et fd=/wd=/cls=/sinceSpd=/und=/rej= dans chaque TICK).
+ *
  * Toutes les méthodes doivent être appelées sur le thread principal (Main Looper),
  * qui est aussi le thread de livraison des événements libVLC et ExoPlayer.
  */
@@ -131,6 +163,22 @@ class FlacSyncEngine(context: Context) {
     private var hardSeekCount: Int = 0
     private var lastSpeedChangeWallMs: Long = 0L
 
+    /** V2.1 — instrumentation de la progression réelle du renderer audio entre deux ticks. */
+    private var lastTickWallMs = 0L
+    private var lastTickFlacPosMs = 0L
+    private var lastWallDeltaMs = 0L
+    private var lastFlacDeltaMs = 0L
+    private var lastProgressionClass = ProgressionClass.NORMAL
+    private var underrunCount = 0
+    private var lastUnderrunWallMs = 0L
+
+    /**
+     * V2.1 — classification d'un tick de la PLL selon la progression réelle de
+     * ExoPlayer.currentPosition (distingue dérive de synchro, blocage renderer, underrun,
+     * pause/attente volontaire). Purement diagnostique : aucun HardSeek automatique.
+     */
+    private enum class ProgressionClass { NORMAL, HELD, BUFFERING, UNDERRUN, STALLED }
+
     private val pllLoop = object : Runnable {
         override fun run() {
             if (released) return
@@ -151,6 +199,7 @@ class FlacSyncEngine(context: Context) {
         exoPlayer.addListener(object : Player.Listener {
             override fun onPlaybackStateChanged(playbackState: Int) {
                 val ready = playbackState == Player.STATE_READY
+                diag("EVENT state=$playbackState pos=${exoPlayer.currentPosition}ms playing=${exoPlayer.isPlaying}")
                 // Tout état non-READY pendant un seek suivi = passage par BUFFERING (vraie latence).
                 if (!ready) syncPolicy.noteSeekBuffering()
                 _telemetry.update { it.copy(isReady = ready, seekLatencyMs = seekLatencyEstMs) }
@@ -158,11 +207,35 @@ class FlacSyncEngine(context: Context) {
                 if (ready) tickPll()
             }
 
+            override fun onPositionDiscontinuity(
+                oldPosition: Player.PositionInfo,
+                newPosition: Player.PositionInfo,
+                reason: Int,
+            ) {
+                // Discontinuité RÉELLE de la timeline FLAC (seek, transition, repositionnement
+                // du renderer) : la PLL réamorce proprement son filtre au prochain tick
+                // (aucun rejet d'outlier sur ce saut).
+                syncPolicy.noteTimelineDiscontinuity("exo-reason=$reason")
+                diag("EVENT discontinuity reason=$reason ${oldPosition.positionMs}ms -> ${newPosition.positionMs}ms state=${exoPlayer.playbackState}")
+            }
+
             override fun onPlayerError(error: PlaybackException) {
                 Log.e(TAG, "Erreur lecteur FLAC : ${error.message}", error)
                 pendingSeekWallMs = null
                 syncPolicy.clearSeekTracking()
                 _telemetry.update { it.copy(error = "Erreur FLAC : ${error.errorCodeName}") }
+            }
+        })
+        exoPlayer.addAnalyticsListener(object : AnalyticsListener {
+            override fun onAudioUnderrun(
+                eventTime: AnalyticsListener.EventTime,
+                bufferSize: Int,
+                bufferSizeMs: Long,
+                elapsedSinceLastFeedMs: Long,
+            ) {
+                underrunCount++
+                lastUnderrunWallMs = SystemClock.elapsedRealtime()
+                diag("EVENT underrun #$underrunCount pos=${exoPlayer.currentPosition}ms state=${exoPlayer.playbackState} bufferSizeMs=$bufferSizeMs elapsedSinceLastFeedMs=$elapsedSinceLastFeedMs")
             }
         })
         mainHandler.postDelayed(pllLoop, PLL_TICK_MS)
@@ -333,16 +406,18 @@ class FlacSyncEngine(context: Context) {
     }
 
     /**
-     * Applique [desired] si pertinent : quantum min, délai min entre deux changements (sauf
-     * urgence ou retour à la vitesse nominale quand le drift est bien rentré dans la zone
-     * morte) -> évite les oscillations 1.015 -> 1.0 -> 0.985 et les re-vidages Sonic.
-     * Retourne true si la vitesse a changé.
+     * Applique [desired] si pertinent : quantum min, délai min entre deux changements (V2.1 :
+     * 5 s, AUCUNE voie urgente — une mesure isolée de drift brut ne change plus jamais la
+     * vitesse ; les grosses dérives soutenues passent par le HardSeek confirmé), ou retour à
+     * la vitesse nominale quand le drift LISSÉ est bien rentré dans la moitié de la zone morte
+     * après SETTLE_MIN_INTERVAL_MS -> évite les oscillations 1.015 -> 1.0 -> 0.985 et les
+     * re-vidages Sonic. Retourne true si la vitesse a changé.
      */
     private fun applySpeedIfNeeded(desired: Float, rawDriftMs: Long, now: Long, nominal: Float, reason: String): Boolean {
         val current = exoPlayer.playbackParameters.speed
         if (abs(desired - current) < SPEED_CHANGE_QUANTUM - 1e-6f) return false
-        val holdElapsed = now - lastSpeedChangeWallMs >= MIN_SPEED_CHANGE_INTERVAL_MS
-        val urgent = abs(rawDriftMs) >= URGENT_SPEED_DRIFT_MS
+        val sinceLastMs = now - lastSpeedChangeWallMs
+        val holdElapsed = sinceLastMs >= MIN_SPEED_CHANGE_INTERVAL_MS
         // Hystérésis autour de la vitesse nominale : on n'y revient que si le drift LISSÉ est
         // bien rentré (moitié de zone morte) et après un intervalle min — décider sur le drift
         // brut (jitter ±150-500 ms) provoquait un retour au nominal toutes les ~1,5 s, soit un
@@ -350,27 +425,63 @@ class FlacSyncEngine(context: Context) {
         val smooth = syncPolicy.diagnostics(now).smoothedDriftMs
         val settleToNominal = abs(desired - nominal) < 1e-6f &&
             abs(smooth) <= syncPolicy.deadbandMs / 2 &&
-            now - lastSpeedChangeWallMs >= SETTLE_MIN_INTERVAL_MS
-        if (!holdElapsed && !urgent && !settleToNominal) return false
-        val why = when {
-            urgent -> "urgent"
-            settleToNominal -> "settle-nominal"
-            else -> reason
-        }
+            sinceLastMs >= SETTLE_MIN_INTERVAL_MS
+        if (!holdElapsed && !settleToNominal) return false
+        val why = if (settleToNominal) "settle-nominal" else reason
         exoPlayer.playbackParameters = PlaybackParameters(desired, 1.0f)
         lastSpeedChangeWallMs = now
-        diag("EVENT speed ${"%.3f".format(current)} -> ${"%.3f".format(desired)} rawDrift=${rawDriftMs}ms smooth=${smooth}ms reason=$why")
+        diag("EVENT speed ${"%.3f".format(current)} -> ${"%.3f".format(desired)} rawDrift=${rawDriftMs}ms smooth=${smooth}ms reason=$why since=${sinceLastMs}ms")
         return true
     }
 
+    /**
+     * V2.1 — tick PLL avec instrumentation de la progression réelle du renderer audio :
+     * delta de currentPosition et delta wall depuis le tick précédent, puis classification
+     * (dérive normale / attente volontaire / BUFFERING / underrun / blocage renderer).
+     */
     private fun tickPll() {
         if (released) return
+        val now = SystemClock.elapsedRealtime()
+        val wallDeltaMs = if (lastTickWallMs > 0L) (now - lastTickWallMs).coerceAtLeast(0L) else 0L
+        val flacPosNow = exoPlayer.currentPosition
+        val flacDeltaMs = if (lastTickWallMs > 0L) flacPosNow - lastTickFlacPosMs else 0L
+        lastTickWallMs = now
+        lastTickFlacPosMs = flacPosNow
+        lastWallDeltaMs = wallDeltaMs
+        lastFlacDeltaMs = flacDeltaMs
+        val cls = classifyProgression(wallDeltaMs, flacDeltaMs, now)
+        // Instrumentation SEULEMENT : une progression anormale n'entraîne AUCUN HardSeek
+        // automatique tant que la cause n'est pas identifiée (le HardSeek reste régi par la
+        // PLL : drift lissé confirmé + corroboration brute + cooldown post-correction).
+        if (cls == ProgressionClass.STALLED && lastProgressionClass != ProgressionClass.STALLED) {
+            diag("EVENT stall flacDelta=${flacDeltaMs}ms wallDelta=${wallDeltaMs}ms pos=${flacPosNow}ms state=${exoPlayer.playbackState} playing=${exoPlayer.isPlaying} cause=unknown (no auto hardseek)")
+        }
+        if (cls == ProgressionClass.UNDERRUN && lastProgressionClass != ProgressionClass.UNDERRUN) {
+            diag("EVENT underrun-recent und=$underrunCount flacDelta=${flacDeltaMs}ms wallDelta=${wallDeltaMs}ms pos=${flacPosNow}ms")
+        }
+        lastProgressionClass = cls
+        tickPllInternal(now)
+    }
+
+    /**
+     * V2.1 — distingue une dérive de synchro normale d'un blocage du renderer audio, d'un
+     * underrun, ou d'une pause/attente volontaire du moteur (wait) ou de la vidéo.
+     */
+    private fun classifyProgression(wallDeltaMs: Long, flacDeltaMs: Long, now: Long): ProgressionClass {
+        if (exoPlayer.playbackState != Player.STATE_READY) return ProgressionClass.BUFFERING
+        if (now < holdUntilWallMs || !exoPlayer.isPlaying) return ProgressionClass.HELD
+        if (now - lastUnderrunWallMs <= UNDERRUN_RECENT_MS) return ProgressionClass.UNDERRUN
+        // Progression anormalement faible ou nulle alors que READY + PLAYING.
+        if (wallDeltaMs >= STALL_WALL_MIN_MS && flacDeltaMs < wallDeltaMs / 4) return ProgressionClass.STALLED
+        return ProgressionClass.NORMAL
+    }
+
+    private fun tickPllInternal(now: Long) {
         if (!shouldPlayFlac()) {
             if (exoPlayer.isPlaying) exoPlayer.pause()
             _telemetry.update { it.copy(isPlaying = false) }
             return
         }
-        val now = SystemClock.elapsedRealtime()
         // Seek/chargement en cours, ou attente volontaire : ne rien décider.
         if (exoPlayer.playbackState != Player.STATE_READY) return
         if (now < holdUntilWallMs) return
@@ -441,7 +552,7 @@ class FlacSyncEngine(context: Context) {
                 if (!exoPlayer.isPlaying) exoPlayer.play()
             }
             is SyncAction.HardSeek -> {
-                diag("EVENT hardseek reason=${action.reason} raw=${action.driftMs}ms smooth=${action.smoothedDriftMs}ms oob=${action.confirmedTicks} state=${exoPlayer.playbackState} playing=${exoPlayer.isPlaying}")
+                diag("EVENT hardseek reason=${action.reason} raw=${action.driftMs}ms smooth=${action.smoothedDriftMs}ms oob=${action.confirmedTicks} state=${exoPlayer.playbackState} playing=${exoPlayer.isPlaying} cls=$lastProgressionClass fd=${lastFlacDeltaMs}ms wd=${lastWallDeltaMs}ms rej=${d.rejectedOutliers} disc=${d.lastDiscontinuityReason}")
                 // Retour à la vitesse nominale avant une correction dure.
                 if (abs(exoPlayer.playbackParameters.speed - nominal) >= 1e-6f) {
                     exoPlayer.playbackParameters = PlaybackParameters(nominal, 1.0f)
@@ -470,7 +581,7 @@ class FlacSyncEngine(context: Context) {
 
         if (now - lastDiagWallMs >= 1_000L) {
             lastDiagWallMs = now
-            diag("TICK raw=${driftMs}ms smooth=${d.smoothedDriftMs}ms oob=${d.outOfBandTicks} flac=${flacPos} target=${targetMs} speed=${"%.3f".format(exoPlayer.playbackParameters.speed)} act=${action::class.simpleName} state=${exoPlayer.playbackState} playing=${exoPlayer.isPlaying} hardSeeks=${hardSeekCount} lat=${seekLatencyEstMs} cd=${d.cooldownRemainingMs}ms")
+            diag("TICK raw=${driftMs}ms smooth=${d.smoothedDriftMs}ms oob=${d.outOfBandTicks} flac=${flacPos} target=${targetMs} speed=${"%.3f".format(exoPlayer.playbackParameters.speed)} act=${action::class.simpleName} state=${exoPlayer.playbackState} playing=${exoPlayer.isPlaying} hardSeeks=${hardSeekCount} lat=${seekLatencyEstMs} cd=${d.cooldownRemainingMs}ms fd=${lastFlacDeltaMs}ms wd=${lastWallDeltaMs}ms cls=$lastProgressionClass nudge=${d.nudgeTicks} sinceSpd=${now - lastSpeedChangeWallMs}ms und=$underrunCount rej=${d.rejectedOutliers}")
         }
 
         _telemetry.update {
