@@ -20,7 +20,7 @@ class PonyCanyonLayoutTest {
     @Test
     fun parsesVolumeNumberFromLabels() {
         assertEquals(18, PonyCanyonLayout.parseVolumeNumber("DRAGON_BALL_Z_18"))
-        assertEquals(18, PonyCanyonLayout.parseVolumeNumber("DBZ_VOL_18")) // label UDF réel du Vol. 18
+        assertEquals(18, PonyCanyonLayout.parseVolumeNumber("DRAGONBALL_Z_18")) // label du disque Vol. 18 vu par libVLC (RP6)
         assertEquals(18, PonyCanyonLayout.parseVolumeNumber("Dragonball Z 18.iso"))
         assertEquals(7, PonyCanyonLayout.parseVolumeNumber("DBZ_VOL07"))
         assertNull(PonyCanyonLayout.parseVolumeNumber("DBZ"))
