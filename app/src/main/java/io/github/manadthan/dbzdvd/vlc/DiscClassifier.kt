@@ -42,7 +42,9 @@ class DiscClassifier(private val engine: VlcEngine) {
     suspend fun classify(fd: Int): DiscClassificationResult = withContext(Dispatchers.IO) {
         val dirMrl = "laser-dir://$fd"
         val dirMedia = Media(engine.libVlc, Uri.parse(dirMrl))
-        dirMedia.addOption(":laser-disc-metadata")
+        // laser.c (vlc laser-media-player) ne lit laser-disc-id / laser-episodes / laser-region que si l'option
+        // « laser-metadata » est active (nom utilisé par LaserMediaPlayer) ; « laser-disc-metadata » était ignorée.
+        dirMedia.addOption(":laser-metadata")
 
         try {
             val parsed = withTimeoutOrNull(CLASSIFY_TIMEOUT_MS) {
