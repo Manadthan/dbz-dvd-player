@@ -61,7 +61,7 @@ object PonyCanyonLayout {
 
     private val trailingNumber = Regex("""(?<!\d)(\d{1,2})(?!.*\d)""")
 
-    /** Extrait le n° de volume d'un label UDF / nom d'ISO ("DRAGON_BALL_Z_18", "Dragonball Z 18.iso"). */
+    /** Extrait le n° de volume d'un label UDF / nom d'ISO ("DBZ_VOL_18", "Dragonball Z 18.iso"). */
     fun parseVolumeNumber(label: String?): Int? {
         if (label.isNullOrBlank()) return null
         val base = label.substringBeforeLast('.').takeIf { label.endsWith(".iso", true) } ?: label
